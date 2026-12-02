@@ -475,7 +475,7 @@ def _call_vlm_api(
     # 检测是否是 OpenRouter（需要额外 header）
     is_openrouter = "openrouter" in model or "openrouter" in api_base
     if is_openrouter:
-        headers["HTTP-Referer"] = "https://github.com/Yachiyo1680/negative-color-corrector"
+        headers["HTTP-Referer"] = "https://github.com/rebinelee/negative-color-corrector"
         headers["X-Title"] = "Negative Color Corrector"
 
     effort = _normalize_reasoning_effort(reasoning_effort)

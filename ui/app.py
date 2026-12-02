@@ -188,8 +188,8 @@ def launch(server_name: str = "127.0.0.1", server_port: int = 7860):
 
         gr.Markdown(
             "---\n"
-            "🐙 [Yachiyo1680/negative-color-corrector]"
-            "(https://github.com/Yachiyo1680/negative-color-corrector)"
+            "🐙 [rebinelee/negative-color-corrector]"
+            "(https://github.com/rebinelee/negative-color-corrector)"
         )
 
     demo.launch(
