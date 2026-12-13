@@ -536,6 +536,8 @@ def _call_vlm_api(
             err_msg = err_body.get("error", {}).get("message", resp.text[:200])
         except Exception:
             err_msg = resp.text[:200]
+        if api_key:
+            err_msg = str(err_msg).replace(api_key, "***")
         raise RuntimeError(
             f"VLM API 错误 {resp.status_code}: {err_msg}"
         )

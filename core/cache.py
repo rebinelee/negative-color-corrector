@@ -58,11 +58,14 @@ def cache_root() -> Path:
     return config_dir / "cache" / "preprocess"
 
 
-def build_photo_cache_key(image: np.ndarray) -> str:
-    """仅根据照片像素内容生成缓存键。"""
+def build_photo_cache_key(
+    image: np.ndarray, *, film_type: str = "negative", levels_percentile: float = 0.2,
+) -> str:
+    """原图、反相方式和色阶裁剪共同决定模型看到的预览。"""
     contiguous = np.ascontiguousarray(image)
     hasher = hashlib.sha256()
     hasher.update(CACHE_VERSION.encode("ascii"))
+    hasher.update(f"\0{film_type}\0{float(levels_percentile)}".encode("utf-8"))
     hasher.update(b"\0")
     hasher.update(str(contiguous.dtype).encode("ascii"))
     hasher.update(b"\0")

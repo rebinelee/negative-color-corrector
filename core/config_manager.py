@@ -28,7 +28,7 @@ DEFAULT_CONFIG_PATH = os.path.join(DEFAULT_CONFIG_DIR, "config.json5")
 class DetectorConfig:
     """偏色检测器配置"""
     mode: str = "auto"           # auto | heuristic | onnx | vlm_api
-    provider: str = "auto"       # auto | openrouter | openai | gemini | custom | ollama
+    provider: str = "auto"       # auto | openrouter | openai | gemini | deepseek | custom | ollama
     model: str = "openai/gpt-4o-mini"
     reasoning_effort: str = "auto"  # auto | off | minimal | low | medium | high
     api_base: str = ""           # 自定义 API 地址
@@ -41,9 +41,9 @@ class DetectorConfig:
 class CorrectionConfig:
     """校色参数配置"""
     film_type: str = "negative"   # negative | positive
-    warmth_style: str = "natural" # natural | kodak_gold | fuji_superia
+    warmth_style: str = "natural" # none | natural | kodak_gold | fuji_superia | cool
     warmth_strength: float = 1.0  # 0.0 ~ 2.0
-    warmth_enabled: bool = False  # 暖调功能暂未启用
+    warmth_enabled: bool = False  # 默认关闭暖调叠加
     levels_percentile: float = 0.2
 
 
@@ -93,55 +93,30 @@ def resolve_env_vars(value: str) -> str:
 
 # ─── JSON5 解析（简易版，不引入额外依赖）───────────────────
 
-def _strip_json5_comments(text: str) -> str:
-    """移除 JSON5 的注释（// 和 /* */）"""
-    # 移除多行注释
-    text = re.sub(r'/\*.*?\*/', '', text, flags=re.DOTALL)
-    # 移除单行注释（注意不在字符串里）
-    result = []
-    in_string = False
-    string_char = None
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if in_string:
-            if ch == '\\':
-                result.append(ch)
-                i += 1
-                if i < len(text):
-                    result.append(text[i])
-                i += 1
-                continue
-            if ch == string_char:
-                in_string = False
-            result.append(ch)
-            i += 1
-            continue
-        if ch in '"\'':
-            in_string = True
-            string_char = ch
-            result.append(ch)
-            i += 1
-            continue
-        if ch == '/' and i + 1 < len(text):
-            if text[i + 1] == '/':
-                # 跳到行尾
-                while i < len(text) and text[i] != '\n':
-                    i += 1
-                result.append('\n')
-                i += 1
-                continue
-        result.append(ch)
-        i += 1
-    return ''.join(result)
+# 先匹配完整字符串，避免把地址里的 //、主机名后的 : 或模型标签当作 JSON5 语法。
+_QUOTED_STRING = r'"(?:\\.|[^"\\])*"' + "|" + r"'(?:\\.|[^'\\])*'"
 
 
-def _trailing_comma_clean(text: str) -> str:
-    """移除对象/数组最后一个元素后的逗号"""
-    # 简单的正则替换（99% 情况够用）
-    text = re.sub(r',\s*}', '}', text)
-    text = re.sub(r',\s*]', ']', text)
-    return text
+def _to_json(text: str) -> str:
+    def strip_comment(match):
+        token = match.group()
+        return " " if token.startswith("/") else token
+
+    def normalize(match):
+        token = match.group()
+        if token.startswith('"'):
+            return token
+        if token.startswith("'"):
+            value = token[1:-1].replace(r"\'", "'").replace('"', r'\"')
+            return '"' + value + '"'
+        if token == ",":
+            return ""
+        return json.dumps(token)  # 无引号的字段名
+
+    text = re.sub(_QUOTED_STRING + r"|//[^\n]*|/\*.*?\*/", strip_comment,
+                  text, flags=re.DOTALL)
+    return re.sub(_QUOTED_STRING + r"|[a-zA-Z_]\w*(?=\s*:)|,(?=\s*[}\]])",
+                  normalize, text)
 
 
 def _convert_keys_to_lowercase(obj):
@@ -170,19 +145,16 @@ def parse_json5(file_path: str) -> dict:
         3. 转换为标准 JSON
         4. json.loads
     """
-    text = Path(file_path).read_text(encoding="utf-8")
-    text = _strip_json5_comments(text)
-    text = _trailing_comma_clean(text)
-    # JSON5 允许 key 不加引号、单引号
-    # 保险起见用 key 加引号的正则替换
-    text = re.sub(r'(?<!")(\b[a-zA-Z_][a-zA-Z0-9_]*\b)(?=\s*:)', r'"\1"', text)
-    text = text.replace("'", '"')
+    text = _to_json(Path(file_path).read_text(encoding="utf-8"))
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError as e:
-        print(f"[Config] JSON5 解析失败: {e}")
-        print(f"[Config] 文件内容预览:\n{text[:500]}")
-        return {}
+        data = json.loads(text) if text.strip() else {}
+    except json.JSONDecodeError as exc:
+        # 错误中只提示位置，避免将密钥输出到日志或回退到其他服务。
+        raise ValueError(
+            f"config.json5 解析失败，请检查第 {exc.lineno} 行第 {exc.colno} 列"
+        ) from exc
+    if not isinstance(data, dict):
+        raise ValueError("config.json5 顶层必须是对象")
     return _convert_keys_to_lowercase(data)
 
 
@@ -222,7 +194,7 @@ DEFAULT_CONFIG_CONTENT = """// ~/.negative-corrector/config.json5
     // 可选: "auto" | "heuristic" | "onnx" | "vlm_api"
     mode: "auto",
 
-    // API Provider: "auto"(按Key优先级) | "openrouter" | "openai" | "gemini" | "deepseek" | "custom" | "ollama"
+    // API Provider: "auto"(先按地址，再按模型名) | "openrouter" | "openai" | "gemini" | "deepseek" | "custom" | "ollama"
     // 显式指定后，由该 Provider 决定 API Key、地址和默认模型
     provider: "auto",
 
@@ -251,10 +223,11 @@ DEFAULT_CONFIG_CONTENT = """// ~/.negative-corrector/config.json5
     // 底片类型: "negative" | "positive"
     film_type: "negative",
 
-    // 暖调风格: "natural" | "kodak_gold" | "fuji_superia"
+    // 暖调风格: "none" | "natural" | "kodak_gold" | "fuji_superia" | "cool"
+    // none 会同时跳过最终偏色检测
     warmth_style: "natural",
 
-    // 暖调功能暂时禁用；后续启用时改为 true
+    // 是否叠加暖调，默认关闭
     warmth_enabled: false,
 
     // 暖调强度: 0.0 ~ 2.0
@@ -299,13 +272,8 @@ class ConfigManager:
         path = Path(self.config_path)
 
         if path.exists():
-            try:
-                self._raw_data = parse_json5(self.config_path)
-                self._mtime = path.stat().st_mtime
-            except Exception as e:
-                print(f"[Config] 加载配置文件失败: {e}")
-                print(f"[Config] 使用默认配置")
-                self._raw_data = {}
+            self._raw_data = parse_json5(self.config_path)
+            self._mtime = path.stat().st_mtime
         else:
             print(f"[Config] 配置文件不存在: {self.config_path}")
             print(f"[Config] 使用默认配置")
@@ -424,6 +392,9 @@ class ConfigManager:
     def _build_config(self, data: dict) -> AppConfig:
         """从 dict 构建 AppConfig"""
 
+        for section in ("providers", "detector", "correction"):
+            if section in data and not isinstance(data[section], dict):
+                raise ValueError(f"config.json5 中的 {section} 必须是对象")
         providers_data = data.get("providers", {})
         detector_data = data.get("detector", {})
         correction_data = data.get("correction", {})

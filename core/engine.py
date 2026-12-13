@@ -5,7 +5,7 @@
   反相 → 色罩分析 → 通道补偿 → 智能色阶 → 暖调控制 → AI检测(闭环)
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 import numpy as np
 from PIL import Image
@@ -23,23 +23,30 @@ from .cache import (
 )
 
 
+MAX_FEEDBACK_ITERATIONS = 10
+
+
 @dataclass
 class CorrectionConfig:
     """校色参数配置"""
     film_type: str = "negative"        # "negative" | "positive"
     warmth_style: WarmthStyle = "natural"
     warmth_strength: float = 1.0       # 0.0 (不暖) ~ 2.0 (超暖)
-    warmth_enabled: bool = False       # 暖调功能暂未启用
+    warmth_enabled: bool = False       # 默认关闭暖调叠加
     levels_percentile: float = 0.2     # 色阶裁剪百分位
-    max_iterations: int = 10           # AI反馈最大迭代次数
+    max_iterations: int = MAX_FEEDBACK_ITERATIONS
     cast_threshold: float = 0.15       # 偏色容忍度 (低于此值视为OK)
     detector_mode: str = "auto"        # "heuristic" | "onnx" | "vlm_api" | "auto"
     # VLM 色罩分析和偏色检测共用的 API 配置
-    vlm_api_key: str = ""
+    vlm_api_key: str = field(default="", repr=False)
     vlm_api_base: str = ""
     vlm_model: str = "openai/gpt-4o-mini"
     vlm_reasoning_effort: str = "auto"
     vlm_allow_keyless: bool = False
+    vlm_timeout: int = 30
+
+    def __post_init__(self):
+        self.max_iterations = max(0, min(self.max_iterations, MAX_FEEDBACK_ITERATIONS))
 
 
 @dataclass
@@ -70,6 +77,7 @@ class Engine:
                 "vlm_api_key": self.config.vlm_api_key,
                 "vlm_api_base": self.config.vlm_api_base,
                 "vlm_model": self.config.vlm_model,
+                "vlm_timeout": self.config.vlm_timeout,
                 "vlm_reasoning_effort": self.config.vlm_reasoning_effort,
             })
         return self.detector
@@ -99,7 +107,10 @@ class Engine:
             self.config.vlm_allow_keyless and bool(self.config.vlm_api_base)
         )
         if use_vlm_mask and cache_enabled():
-            photo_key = build_photo_cache_key(image)
+            photo_key = build_photo_cache_key(
+                image, film_type=self.config.film_type,
+                levels_percentile=self.config.levels_percentile,
+            )
             cached_preprocessed_jpeg = load_preprocessed_jpeg(photo_key)
             if cached_preprocessed_jpeg is not None:
                 print("[Engine] 命中预处理缓存"
@@ -123,7 +134,7 @@ class Engine:
                 "api_key": self.config.vlm_api_key,
                 "allow_keyless": self.config.vlm_allow_keyless,
                 "model": self.config.vlm_model,
-                "timeout": 30,
+                "timeout": self.config.vlm_timeout,
                 "reasoning_effort": self.config.vlm_reasoning_effort,
                 "levels_percentile": self.config.levels_percentile,
                 "photo_key": photo_key,
@@ -144,7 +155,7 @@ class Engine:
                           max_val=max_val)
         print("[Engine] 智能色阶完成")
 
-        # ── Step 5: 暖调控制（暂时禁用） ──
+        # ── Step 5: 暖调控制 ──
         if self.config.warmth_enabled:
             img = apply_warmth(img, style=self.config.warmth_style,
                                strength=self.config.warmth_strength,
@@ -211,9 +222,9 @@ class Engine:
             cast = detector.detect(detect_input)
             iters = i + 1
 
-            if cast.is_ok or cast.severity < self.config.cast_threshold:
+            final_cast = cast
+            if cast.cast_type == "ok" or cast.severity < self.config.cast_threshold:
                 print(f"[Engine] 偏色检测 OK (迭代 {i+1})")
-                final_cast = cast
                 break
 
             direction_pairs = {
@@ -248,7 +259,7 @@ class Engine:
         detect_input = np.clip(img_out / max_val * 255, 0, 255).astype(np.uint8)
         cast = detector.detect(detect_input)
 
-        if cast.is_ok or cast.severity < self.config.cast_threshold:
+        if cast.cast_type == "ok" or cast.severity < self.config.cast_threshold:
             print(f"[Engine] VLM 偏色检测 OK (severity={cast.severity:.3f})")
             if cast.detail:
                 print(f"[Engine] VLM detail: {cast.detail}")
