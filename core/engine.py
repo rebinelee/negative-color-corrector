@@ -23,6 +23,9 @@ from .cache import (
 )
 
 
+MAX_FEEDBACK_ITERATIONS = 10
+
+
 @dataclass
 class CorrectionConfig:
     """校色参数配置"""
@@ -31,7 +34,7 @@ class CorrectionConfig:
     warmth_strength: float = 1.0       # 0.0 (不暖) ~ 2.0 (超暖)
     warmth_enabled: bool = False       # 默认关闭暖调叠加
     levels_percentile: float = 0.2     # 色阶裁剪百分位
-    max_iterations: int = 10           # AI反馈最大迭代次数
+    max_iterations: int = MAX_FEEDBACK_ITERATIONS
     cast_threshold: float = 0.15       # 偏色容忍度 (低于此值视为OK)
     detector_mode: str = "auto"        # "heuristic" | "onnx" | "vlm_api" | "auto"
     # VLM 色罩分析和偏色检测共用的 API 配置
@@ -41,6 +44,9 @@ class CorrectionConfig:
     vlm_reasoning_effort: str = "auto"
     vlm_allow_keyless: bool = False
     vlm_timeout: int = 30
+
+    def __post_init__(self):
+        self.max_iterations = max(0, min(self.max_iterations, MAX_FEEDBACK_ITERATIONS))
 
 
 @dataclass

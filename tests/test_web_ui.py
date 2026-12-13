@@ -11,7 +11,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from core import CastResult, ConfigManager, Engine
 from core.image_io import BATCH_LIMIT, load_image
@@ -227,10 +227,29 @@ class WebPipelineTests(unittest.TestCase):
 
     def test_numeric_fields_reject_invalid_inputs(self):
         for name, value in (("warmth_strength", "2.1"), ("levels_percentile", "nan"),
+                            ("max_iterations", "11"),
                             ("max_iterations", "1.5"), ("cast_threshold", "-0.1"),
                             ("timeout", "0")):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 _options({name: value})
+
+    def test_inherited_iteration_limit_and_explicit_overrides(self):
+        self.config.write_text("""{
+            detector: {mode: "heuristic", provider: "ollama", max_iterations: 50},
+            correction: {film_type: "positive", warmth_style: "natural", warmth_enabled: false},
+        }""", encoding="utf-8")
+        biased = np.full((100, 100, 3), [25, 30, 220], dtype=np.uint8)
+        biased[:5] = [220, 230, 35]
+        Image.fromarray(biased).save(self.source)
+        for override, expected in [("", "偏色检测 10 次"), ("2", "偏色检测 2 次"),
+                                   ("0", "迭代次数为 0")]:
+            with self.subTest(override=override):
+                self.assertIn(expected, self.web(max_iterations=override)[1])
+        self.assertIn("最多迭代 10 次", _config_summary())
+        with patch("core.Engine", wraps=Engine) as engine:
+            self.cli("--max-iter", "50")
+        self.assertEqual(engine.call_args.args[0].max_iterations, 10)
+        self.post.assert_not_called()
 
     def test_cli_explicit_defaults_and_web_form_match(self):
         cfg, _ = build_correction_config(ConfigManager(), _options({
@@ -265,6 +284,74 @@ class WebPipelineTests(unittest.TestCase):
             '{detector: {mode:"vlm_api", provider:"ollama", timeout:0}}', encoding="utf-8")
         self.assertIn("超时", self.web()[1])
         self.post.assert_not_called()
+
+    def test_tiff_preview_and_export_use_rgb_colors(self):
+        indices = np.tile(np.repeat(np.arange(5, dtype=np.uint8), 20), (60, 1))
+        palette = Image.fromarray(indices)
+        palette.putpalette([255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255])
+        rgb = palette.convert("RGB")
+        for image in (rgb.convert("CMYK"), palette, rgb):
+            for orientation in (1, 6):
+                with self.subTest(mode=image.mode, orientation=orientation):
+                    self.source = self.root / f"{image.mode}.tif"
+                    image.save(self.source, tiffinfo={274: orientation})
+                    pairs, report = self.web(warmth_style="none", warmth_enabled="off")
+                    self.assertEqual(len(pairs), 1, report)
+                    before, after = _compare(pairs, 0)
+                    expected = rgb if orientation == 1 else np.rot90(rgb, -1)
+                    np.testing.assert_array_equal(before, expected)
+                    np.testing.assert_array_equal(after, expected)
+                    with patch.dict("sys.modules", {"tifffile": None}):
+                        np.testing.assert_array_equal(load_image(self.source), expected)
+
+    @unittest.skipUnless(find_spec("tifffile"), "需 tifffile")
+    def test_16bit_tiff_color_samples(self):
+        import tifffile
+
+        path = self.root / "scan.tif"
+        cmyk = np.array([[[0, 65535, 65535, 0], [125, 0, 0, 1000], [0, 0, 0, 65535]]], np.uint16)
+        tifffile.imwrite(path, cmyk, photometric="separated")
+        np.testing.assert_array_equal(
+            load_image(path), [[[65535, 0, 0], [64412, 64535, 64535], [0, 0, 0]]],
+        )
+        indices = np.array([[0, 1, 65535]], np.uint16)
+        table = np.zeros((3, 65536), np.uint16)
+        table[0, 0], table[1, 1], table[2, 65535] = 15, 333, 55555
+        tifffile.imwrite(path, indices, photometric="palette", colormap=table)
+        np.testing.assert_array_equal(load_image(path), [[[15, 0, 0], [0, 333, 0], [0, 0, 55555]]])
+        tifffile.imwrite(path, indices, photometric="miniswhite")
+        np.testing.assert_array_equal(load_image(path)[:, :, 0], [[65535, 65534, 0]])
+
+    def test_exif_orientation_applied_once_in_preview_and_export(self):
+        self.source = self.root / "scan.jpg"
+        for orientation in range(1, 9):
+            with self.subTest(orientation=orientation):
+                exif = Image.Exif()
+                exif[274] = orientation
+                Image.fromarray(self.pixels).save(self.source, exif=exif)
+                with Image.open(self.source) as image:
+                    expected = ImageOps.exif_transpose(image)
+                pairs, report = self.web(warmth_style="none")
+                self.assertEqual(len(pairs), 1, report)
+                before, after = _compare(pairs, 0)
+                np.testing.assert_array_equal(before, expected)
+                self.assertEqual(after.size, expected.size)
+                with Image.open(pairs[0][1]) as image:
+                    self.assertEqual(image.getexif().get(274, 1), 1)
+
+    @unittest.skipUnless(find_spec("imagecodecs") and find_spec("tifffile"), "需 16 位图像依赖")
+    def test_16bit_orientation_preserves_samples(self):
+        import tifffile
+
+        pixels = self.pixels.astype(np.uint16) * 231
+        tif = self.root / "scan.tiff"
+        tifffile.imwrite(tif, pixels, photometric="rgb", extratags=[(274, "H", 1, 6, False)])
+        np.testing.assert_array_equal(load_image(tif), np.rot90(pixels, -1))
+        exif = Image.Exif()
+        exif[274] = 8
+        Image.fromarray(pixels[:, :, 0]).save(self.source, exif=exif)
+        expected = np.repeat(np.rot90(pixels[:, :, :1]), 3, axis=2)
+        np.testing.assert_array_equal(load_image(self.source), expected)
 
     @unittest.skipUnless(find_spec("imagecodecs") and find_spec("tifffile"), "需 16 位图像依赖")
     def test_full_resolution_download_matches_cli_for_16bit_tiff_and_png(self):

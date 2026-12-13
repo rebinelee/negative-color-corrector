@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from core import ConfigManager, PROVIDERS, get_warmth_presets
 from core.cast_detector import REASONING_EFFORT_CHOICES
+from core.engine import MAX_FEEDBACK_ITERATIONS
 from core.image_io import BATCH_LIMIT, IMAGE_EXTENSIONS
 from core.pipeline import PipelineOptions, build_correction_config
 from ui.processing import correct_files, package_outputs, preview
@@ -17,7 +18,7 @@ INHERIT = "__config__"
 NUMBERS = {
     "levels_percentile": ("双侧裁剪 (%)", float, 0, 49.99),
     "warmth_strength": ("暖调强度", float, 0, 2),
-    "max_iterations": ("最大迭代次数", int, 0, 10),
+    "max_iterations": ("最大迭代次数", int, 0, MAX_FEEDBACK_ITERATIONS),
     "cast_threshold": ("偏色容忍度", float, 0, 1),
     "timeout": ("请求超时 (秒)", int, 1, None),
 }
