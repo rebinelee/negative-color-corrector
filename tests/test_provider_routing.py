@@ -1,11 +1,16 @@
 import unittest
 from argparse import Namespace
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
+
+from PIL import Image
 
 from core.cast_detector import _call_vlm_api
 from core.config_manager import AppConfig
 from core.model_provider import PROVIDERS
-from main import _resolve_vlm
+from main import _resolve_vlm, main
 
 
 class ProviderRoutingTests(unittest.TestCase):
@@ -39,7 +44,90 @@ class ProviderRoutingTests(unittest.TestCase):
         self.cfg.detector.api_base = PROVIDERS["gemini"].base_url
         self.assertEqual(self.resolve()[2], "gemini-key")
         self.args.api_base = "https://proxy.example/openrouter"
+        self.cfg.providers.custom_api_base = "https://proxy.example/v1"
         self.assertEqual(self.resolve()[2], "custom-key")
+
+    def test_custom_key_requires_matching_origin(self):
+        self.cfg.providers.custom_api_base = "https://a.example/v1"
+        for provider in ("auto", "custom"):
+            self.args.provider = provider
+            for base in ("https://b.example/v1", "http://a.example/v1",
+                         "https://a.example:8443/v1"):
+                with self.subTest(provider=provider, base=base):
+                    self.args.api_base = base
+                    with self.assertRaisesRegex(ValueError, "--api-key"):
+                        self.resolve()
+        self.manager.get_api_key.assert_not_called()
+        self.args.api_key = "override"
+        self.assertEqual(self.resolve()[2], "override")
+        self.manager.get_api_key.assert_not_called()
+
+    def test_cli_address_alone_cannot_bind_stored_custom_key(self):
+        self.args.api_base = "https://a.example:443/v2"
+        with self.assertRaisesRegex(ValueError, "--api-key"):
+            self.resolve()
+        self.manager.get_api_key.assert_not_called()
+        self.cfg.detector.api_base = "https://a.example/v1"
+        self.assertEqual(self.resolve()[2], "custom-key")
+
+    @patch("core.cast_detector.requests.post")
+    def test_whitespace_base_never_sends_request(self, post):
+        with self.assertRaisesRegex(RuntimeError, "空白"):
+            _call_vlm_api(" \t ", "dummy", "gemini-flash", "prompt", "")
+        post.assert_not_called()
+        self.args.api_base = "  "
+        with self.assertRaises(ValueError):
+            self.resolve()
+        self.manager.get_api_key.assert_not_called()
+
+    def test_keyless_ollama_overrides(self):
+        self.args.provider = "ollama"
+        for base in ("http://127.0.0.1:11434/v1", "http://lan.example:9000/v1"):
+            self.args.api_base = base
+            self.assertEqual(self.resolve(), ("llava", base, ""))
+        self.manager.get_api_key.assert_not_called()
+
+    def run_cli(self, folder, *args):
+        source = Path(folder) / "input.jpg"
+        output = Path(folder) / "output.jpg"
+        Image.new("RGB", (64, 64), (90, 100, 110)).save(source)
+        self.manager.load.return_value = self.cfg
+        argv = ["main.py", str(source), "-o", str(output), *args]
+        with patch("core.ConfigManager", return_value=self.manager), \
+                patch("sys.argv", argv), patch("sys.stdout", new_callable=StringIO), \
+                patch("sys.stderr", new_callable=StringIO) as stderr:
+            main()
+        self.assertTrue(output.exists())
+        return stderr.getvalue()
+
+    @patch("core.cast_detector.requests.post")
+    def test_ollama_request_uses_override_without_authorization(self, post):
+        post.return_value.json.return_value = {
+            "choices": [{"message": {"content": '{"cast":"ok"}'}}]}
+        base = "http://127.0.0.1:11434/v1"
+        with TemporaryDirectory() as folder:
+            self.run_cli(folder, "-d", "vlm_api", "-w", "natural",
+                         "--provider", "ollama", "--api-base", base)
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args[0], base + "/chat/completions")
+        self.assertNotIn("Authorization", post.call_args.kwargs["headers"])
+
+    @patch("core.cast_detector.requests.post")
+    def test_invalid_optional_provider_allows_offline_correction(self, post):
+        self.cfg.detector.provider = "custom"
+        with TemporaryDirectory() as folder:
+            warning = self.run_cli(folder, "-d", "heuristic")
+        self.assertIn("VLM", warning)
+        post.assert_not_called()
+
+    @patch("core.cast_detector.requests.post")
+    def test_explicit_vlm_requires_target_key_even_without_warmth(self, post):
+        self.manager.get_api_key.side_effect = {"openai": "different-key"}.get
+        with TemporaryDirectory() as folder, self.assertRaisesRegex(SystemExit, "OpenRouter"):
+            self.run_cli(folder, "-d", "vlm_api", "-w", "none",
+                         "--model", "openai/gpt-4o-mini")
+        self.manager.get_api_key.assert_called_once_with("openrouter")
+        post.assert_not_called()
 
     def test_custom_requires_address(self):
         self.cfg.detector.provider = "custom"

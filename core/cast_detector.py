@@ -473,7 +473,9 @@ def _call_vlm_api(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    base = ((api_base or "").strip() or PROVIDERS["openrouter"].base_url).rstrip("/")
+    if api_base and not api_base.strip():
+        raise RuntimeError("VLM API 地址不能仅包含空白字符")
+    base = (api_base or PROVIDERS["openrouter"].base_url).strip().rstrip("/")
     is_openrouter = provider_for_base(base) == "openrouter"
     if is_openrouter:
         headers["HTTP-Referer"] = "https://github.com/rebinelee/negative-color-corrector"

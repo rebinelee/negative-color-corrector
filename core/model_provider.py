@@ -82,7 +82,7 @@ PROVIDERS = {
 }
 
 
-def _api_origin(base: str):
+def api_origin(base: str) -> tuple[str, str, int]:
     url = urlsplit(base)
     if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
         raise ValueError("API 地址必须是有效的 HTTP(S) 地址，且不能包含用户凭据")
@@ -92,9 +92,9 @@ def _api_origin(base: str):
 
 def provider_for_base(base: str) -> str:
     """按协议、主机和端口匹配，避免把代理路径或相似域名当作官方服务。"""
-    origin = _api_origin(base)
+    origin = api_origin(base)
     for provider in PROVIDERS.values():
-        if provider.base_url and origin == _api_origin(provider.base_url):
+        if provider.base_url and origin == api_origin(provider.base_url):
             return provider.id
     return "custom"
 

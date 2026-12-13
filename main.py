@@ -155,17 +155,21 @@ def _expand_inputs(inputs: list[str], recursive: bool) -> list[str]:
     return result
 
 
-def _resolve_vlm(args, cfg, cfg_mgr):
+def _resolve_vlm(args, cfg, cfg_mgr, *, require_vlm=False):
     """先确定目标服务，再读取该服务的密钥。"""
-    from core.model_provider import PROVIDERS, provider_for_base
+    from core.model_provider import PROVIDERS, api_origin, provider_for_base
 
     configured = cfg.detector.provider or "auto"
     provider_id = configured if args.provider == "auto" else args.provider
     model = args.model or cfg.detector.model
-    base = (args.api_base or cfg.detector.api_base or "").strip()
+    base = args.api_base or cfg.detector.api_base or ""
+    if base and not base.strip():
+        raise ValueError("API 地址不能仅包含空白字符")
+    base = base.strip()
+    target = provider_for_base(base) if base else None
     if provider_id == "auto":
-        if base:
-            provider_id = provider_for_base(base)
+        if target:
+            provider_id = target
         elif "/" in model:
             provider_id = "openrouter"
         elif "deepseek" in model.lower():
@@ -182,7 +186,9 @@ def _resolve_vlm(args, cfg, cfg_mgr):
         base = (cfg.providers.custom_api_base or "").strip()
         if not base:
             raise ValueError("Custom Provider 需要 --api-base 或 providers.custom_api_base")
-    if base and provider_for_base(base) != provider_id:
+        target = provider_for_base(base)
+    # Ollama 的本地别名、局域网主机和非默认端口都属于非预置地址。
+    if target and target != provider_id and not (provider_id == "ollama" and target == "custom"):
         raise ValueError(
             f"API 地址与 Provider {provider_id} 不匹配，请检查 --api-base 或 detector.api_base。"
             "使用第三方代理时请配置 custom Provider 和对应密钥。"
@@ -192,7 +198,16 @@ def _resolve_vlm(args, cfg, cfg_mgr):
         or (args.provider != "auto" and provider_id != configured)
     ):
         model = provider.default_model
-    key = args.api_key or cfg_mgr.get_api_key(provider_id)
+    key = (args.api_key or "").strip()
+    if not key and provider.requires_key:
+        if provider_id == "custom":
+            # CLI 覆盖地址不能成为已保存密钥的信任依据。
+            saved_base = (cfg.providers.custom_api_base or cfg.detector.api_base or "").strip()
+            if not saved_base or api_origin(saved_base) != api_origin(base):
+                raise ValueError("自定义地址与已保存的密钥来源不匹配，请用 --api-key 指定对应密钥")
+        key = (cfg_mgr.get_api_key(provider_id) or "").strip()
+        if require_vlm and not key:
+            raise ValueError(f"{provider.label} 缺少 API Key，请配置该服务的密钥或使用 --api-key")
     return model, base or provider.base_url, key
 
 
@@ -216,9 +231,13 @@ def _run_cli(args):
     levels_percentile = args.percentile if args.percentile != 0.2 else cfg.correction.levels_percentile
     detector_mode = args.detector if args.detector != "auto" else cfg.detector.mode
     try:
-        model, api_base, api_key = _resolve_vlm(args, cfg, cfg_mgr)
+        model, api_base, api_key = _resolve_vlm(
+            args, cfg, cfg_mgr, require_vlm=detector_mode == "vlm_api")
     except ValueError as exc:
-        sys.exit(f"[NCC] Provider 配置错误: {exc}")
+        if detector_mode == "vlm_api":
+            sys.exit(f"[NCC] Provider 配置错误: {exc}")
+        print(f"[NCC] 已禁用可选 VLM，继续离线校色: {exc}", file=sys.stderr)
+        model, api_base, api_key = "", "", ""
     reasoning_effort = (
         args.reasoning_effort
         if args.reasoning_effort is not None
