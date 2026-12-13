@@ -1,0 +1,346 @@
+"""在不安装 Gradio 的 CLI 环境中也能验证网页参数与实际校色结果。"""
+
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from importlib.util import find_spec
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+from zipfile import ZipFile
+
+import numpy as np
+from PIL import Image
+
+from core import CastResult, ConfigManager, Engine
+from core.image_io import BATCH_LIMIT, load_image
+from core.model_provider import PROVIDERS
+from core.pipeline import PipelineOptions, build_correction_config
+from main import main
+from ui.app import INHERIT, _compare, _config_summary, _options
+from ui.processing import correct_files, package_outputs
+
+
+class WebPipelineTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.config = self.root / "config.json5"
+        self.config.write_text("""{
+            correction: {
+                film_type: "positive", warmth_enabled: true,
+                warmth_style: "cool", warmth_strength: 1.6, levels_percentile: 0.4,
+            },
+            detector: {
+                mode: "heuristic", max_iterations: 4, cast_threshold: 0.35,
+                timeout: 63, provider: "ollama", model: 'llava:13b', reasoning_effort: "high",
+            },
+        }""", encoding="utf-8")
+        env = patch.dict(os.environ, {
+            "NCC_CONFIG_PATH": str(self.config), "NCC_CACHE_DIR": str(self.root / "cache"),
+            "OPENAI_API_KEY": "", "OPENROUTER_API_KEY": "", "GEMINI_API_KEY": "",
+            "DEEPSEEK_API_KEY": "", "NCC_API_KEY": "",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        self.source = self.root / "scan.png"
+        self.pixels = np.random.default_rng(42).integers(0, 256, (48, 64, 3), dtype=np.uint8)
+        Image.fromarray(self.pixels).save(self.source)
+        mock_post = patch("core.cast_detector.requests.post")
+        self.post = mock_post.start()
+        self.addCleanup(mock_post.stop)
+        self.post.return_value.json.return_value = {
+            "choices": [{"message": {"content": '{"regions":[{"center":[0.5,0.5]}],"cast":"ok"}'}}],
+        }
+
+    def web(self, **kwargs):
+        return correct_files([self.source], _options(kwargs), self.root)
+
+    def cli(self, *flags):
+        out = self.root / ("cli" + self.source.suffix)
+        argv = ["main.py", str(self.source), "-o", str(out), *flags]
+        with patch("sys.argv", argv):
+            main()
+        return out
+
+    def test_empty_form_inherits_all_config_fields_and_matches_cli(self):
+        options = _options({
+            "film_type": INHERIT, "warmth_enabled": INHERIT, "warmth_style": INHERIT,
+            "warmth_strength": "", "levels_percentile": None, "detector_mode": INHERIT,
+            "cast_threshold": "", "max_iterations": "", "timeout": "",
+            "provider": INHERIT, "model": "", "api_base": "", "default_base": False,
+            "api_key": "", "reasoning_effort": INHERIT,
+        })
+        self.assertEqual(options, PipelineOptions())
+        cfg, warning = build_correction_config(ConfigManager(), options)
+        self.assertFalse(warning)
+        self.assertEqual((cfg.film_type, cfg.warmth_style, cfg.warmth_enabled,
+                          cfg.warmth_strength, cfg.levels_percentile),
+                         ("positive", "cool", True, 1.6, 0.4))
+        self.assertEqual((cfg.detector_mode, cfg.max_iterations, cfg.cast_threshold,
+                          cfg.vlm_model, cfg.vlm_reasoning_effort, cfg.vlm_timeout),
+                         ("heuristic", 4, 0.35, "llava:13b", "high", 63))
+        pairs, report = self.web()
+        self.assertIn("正片", report)
+        self.assertIn("cool × 1.6", report)
+        with patch("core.Engine", wraps=Engine) as engine:
+            np.testing.assert_array_equal(load_image(pairs[0][1]), load_image(self.cli()))
+        self.assertEqual(engine.call_args.args[0], cfg)
+        self.post.assert_not_called()
+
+    def test_explicit_auto_zero_false_and_default_values_do_override(self):
+        saved = self.config.read_bytes()
+        values = dict(
+            film_type="negative", warmth_style="none", warmth_enabled="off",
+            warmth_strength="0", levels_percentile="0.2", max_iterations="0",
+            cast_threshold="0", detector_mode="auto", provider="auto", model="gpt-4o",
+            reasoning_effort="auto", timeout="30",
+        )
+        cfg, _ = build_correction_config(ConfigManager(), _options(values))
+        self.assertEqual((cfg.film_type, cfg.warmth_style, cfg.warmth_enabled,
+                          cfg.warmth_strength, cfg.levels_percentile),
+                         ("negative", "none", False, 0, 0.2))
+        self.assertEqual((cfg.detector_mode, cfg.max_iterations, cfg.cast_threshold,
+                          cfg.vlm_reasoning_effort, cfg.vlm_timeout), ("auto", 0, 0, "auto", 30))
+        self.assertEqual(cfg.vlm_api_base, PROVIDERS["openai"].base_url)
+        pairs, report = self.web(**values)
+        self.assertIn("已跳过", report)
+        out = self.cli("-f", "negative", "-w", "none", "--percentile", "0.2", "-d", "auto")
+        np.testing.assert_array_equal(load_image(pairs[0][1]), load_image(out))
+        self.assertEqual(self.config.read_bytes(), saved)
+        self.post.assert_not_called()
+
+    def test_custom_config_keeps_port_model_and_only_target_key_in_both_requests(self):
+        self.config.write_text("""{
+            providers: { // 冒号、斜杠和注释不能破坏 JSON5 字符串
+                custom_api_base: 'http://localhost:8000/v1', custom_api_key: "saved-key",
+                openrouter_api_key: "other-key",
+            },
+            detector: { mode: "vlm_api", provider: "custom", timeout: 51,
+                        model: "local/vision:latest", reasoning_effort: "high", },
+        }""", encoding="utf-8")
+        pairs, report = self.web()
+        self.assertEqual(len(pairs), 1, report)
+        self.assertIn("vlm_gray", report)
+        self.assertIn("localhost:8000", report)
+        self.assertEqual(self.post.call_count, 2)
+        for call in self.post.call_args_list:
+            self.assertEqual(call.args[0], "http://localhost:8000/v1/chat/completions")
+            self.assertEqual(call.kwargs["headers"]["Authorization"], "Bearer saved-key")
+            self.assertEqual(call.kwargs["json"]["model"], "local/vision:latest")
+            self.assertEqual(call.kwargs["json"]["reasoning_effort"], "high")
+            self.assertEqual(call.kwargs["timeout"], 51)
+        for secret in ("saved-key", "other-key"):
+            self.assertNotIn(secret, report + _config_summary())
+
+    def test_changed_custom_origin_cannot_reuse_saved_key(self):
+        self.config.write_text("""{
+            providers: { custom_api_base: "https://a.example/v1", custom_api_key: "saved-key" },
+            detector: { mode: "vlm_api", provider: "custom" },
+        }""", encoding="utf-8")
+        base = "https://b.example/v1"
+        pairs, report = self.web(api_base=base)
+        self.assertFalse(pairs)
+        self.assertIn("不匹配", report)
+        self.post.assert_not_called()
+
+        _, report = self.web(api_base=base, api_key="temporary-key", model="test-vl",
+                             reasoning_effort="auto", timeout="5", warmth_style="none")
+        self.post.assert_called_once()
+        self.assertEqual(self.post.call_args.args[0], base + "/chat/completions")
+        request = self.post.call_args.kwargs
+        self.assertEqual(request["headers"]["Authorization"], "Bearer temporary-key")
+        self.assertEqual(request["timeout"], 5)
+        self.assertNotIn("reasoning_effort", request["json"])
+        self.assertNotIn("temporary-key", report + self.config.read_text(encoding="utf-8"))
+
+    def test_keyless_ollama_runs_and_can_ignore_configured_base(self):
+        self.config.write_text("""{
+            detector: { provider: "openai", api_base: "https://api.openai.com/v1" },
+        }""", encoding="utf-8")
+        pairs, report = self.web(detector_mode="vlm_api", provider="ollama",
+                                 default_base=True, warmth_style="none")
+        self.assertEqual(len(pairs), 1, report)
+        self.post.assert_called_once()
+        self.assertEqual(self.post.call_args.args[0], "http://localhost:11434/v1/chat/completions")
+        self.assertNotIn("Authorization", self.post.call_args.kwargs["headers"])
+
+    def test_invalid_or_missing_credentials_and_offline_warnings(self):
+        self.config.write_text("""{
+            providers: { openai_api_key: "a-different-key" },
+            detector: { provider: "gemini", mode: "vlm_api" },
+        }""", encoding="utf-8")
+        for opts, expected in [
+            ({}, "缺少 API Key"), ({"api_base": "  "}, "空白"),
+            ({"api_base": "https://openrouter.ai/api/v1"}, "不匹配"),
+            ({"provider": "custom"}, "需要 API 地址"),
+        ]:
+            pairs, report = self.web(**opts)
+            self.assertFalse(pairs)
+            self.assertIn(expected, report)
+        pairs, report = self.web(provider="custom", detector_mode="heuristic")
+        self.assertEqual(len(pairs), 1)
+        self.assertIn("继续离线校色", report)
+        _, report = self.web(detector_mode="auto")
+        self.assertIn("已回退到启发式算法", report)
+        self.post.assert_not_called()
+
+    def test_reload_and_malformed_config_never_falls_back_to_another_provider(self):
+        self.assertIn("正片", self.web()[1])
+        self.config.write_text('{detector:{provider:"ollama"}}', encoding="utf-8")
+        self.assertIn("负片", self.web()[1])
+        self.config.write_text('{providers:{custom_api_key:"private-value",', encoding="utf-8")
+        with patch.dict(os.environ, OPENROUTER_API_KEY="other"), redirect_stdout(StringIO()) as log:
+            pairs, report = self.web()
+            self.assertFalse(pairs)
+            self.assertIn("解析失败", report)
+            self.assertNotIn("private-value", log.getvalue() + report + _config_summary())
+        self.post.assert_not_called()
+
+    def test_batch_limit_naming_partial_failure_and_selection(self):
+        bad = self.root / "broken.png"
+        bad.write_bytes(b"invalid")
+        for paths, filename in [
+            ([], ""), ([self.source] * (BATCH_LIMIT + 1), ""),
+            ([self.source] * 2, "file.png"), ([self.source], "../escape.png"),
+            ([self.source], "C:\\outside.tiff"), ([self.source], "unsafe.exe"),
+        ]:
+            with self.subTest(filename=filename, count=len(paths)):
+                pairs, report = correct_files(paths, PipelineOptions(), self.root, filename)
+                self.assertFalse(pairs, report)
+        pairs, report = correct_files([bad, self.source, self.source], PipelineOptions(), self.root)
+        self.assertIn("完成 2/3", report)
+        self.assertIn("broken.png", report)
+        self.assertNotEqual(pairs[0][1], pairs[1][1])
+        targets = [target for _, target in pairs]
+        with ZipFile(package_outputs(targets)) as archive:
+            self.assertEqual(archive.namelist(), ["scan.png", "scan_2.png"])
+            for path in targets:
+                self.assertEqual(archive.read(Path(path).name), Path(path).read_bytes())
+        before, after = _compare(pairs, 1)
+        self.assertEqual(before.size, after.size)
+        self.assertEqual(_compare(pairs, 3), (None, None))
+        np.testing.assert_array_equal(load_image(self.source), self.pixels)
+        self.post.assert_not_called()
+
+    def test_numeric_fields_reject_invalid_inputs(self):
+        for name, value in (("warmth_strength", "2.1"), ("levels_percentile", "nan"),
+                            ("max_iterations", "1.5"), ("cast_threshold", "-0.1"),
+                            ("timeout", "0")):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                _options({name: value})
+
+    def test_cli_explicit_defaults_and_web_form_match(self):
+        cfg, _ = build_correction_config(ConfigManager(), _options({
+            "detector_mode": "auto", "film_type": "negative", "warmth_strength": "1",
+            "max_iterations": "10", "cast_threshold": "0.15", "levels_percentile": "0.2",
+            "provider": "auto", "model": "gpt-4o", "reasoning_effort": "auto", "timeout": "30",
+        }))
+        with patch("core.Engine", wraps=Engine) as engine:
+            self.cli("-f", "negative", "-d", "auto", "-s", "1.0", "--max-iter", "10",
+                     "--threshold", "0.15", "--percentile", "0.2", "--provider", "auto",
+                     "--model", "gpt-4o", "--reasoning-effort", "auto", "--timeout", "30")
+        self.assertEqual(engine.call_args.args[0], cfg)
+        self.post.assert_not_called()
+
+    def test_low_cast_threshold_applies_in_both_detector_paths(self):
+        cast = CastResult("blue", 0.1, 0.8, 0.7)
+        with patch("core.cast_detector.HeuristicCastDetector.detect", return_value=cast) as detect:
+            _, report = self.web(cast_threshold="0.05", max_iterations="2")
+        self.assertEqual(detect.call_count, 2)
+        self.assertIn("偏色检测 2 次 · blue", report)
+        with patch("core.cast_detector.VLModelCastDetector.detect", return_value=cast):
+            _, report = self.web(detector_mode="vlm_api", cast_threshold="0.05")
+        self.assertIn("VLM 单次修正", report)
+
+    def test_invalid_sections_and_timeouts_fail_before_requests(self):
+        for section in ("correction", "detector", "providers"):
+            self.config.write_text("{" + section + ": null}", encoding="utf-8")
+            pairs, report = self.web()
+            self.assertFalse(pairs)
+            self.assertIn(section, report)
+        self.config.write_text(
+            '{detector: {mode:"vlm_api", provider:"ollama", timeout:0}}', encoding="utf-8")
+        self.assertIn("超时", self.web()[1])
+        self.post.assert_not_called()
+
+    @unittest.skipUnless(find_spec("imagecodecs") and find_spec("tifffile"), "需 16 位图像依赖")
+    def test_full_resolution_download_matches_cli_for_16bit_tiff_and_png(self):
+        import imagecodecs
+        import tifffile
+
+        pixels = np.random.default_rng(51).integers(0, 65536, (96, 128, 3), dtype=np.uint16)
+        for ext in (".TIF", ".png"):
+            with self.subTest(ext=ext):
+                self.source = self.root / ("底片" + ext)
+                if ext == ".png":
+                    self.source.write_bytes(imagecodecs.png_encode(pixels))
+                else:
+                    tifffile.imwrite(self.source, pixels, photometric="rgb", compression="lzw")
+                pairs, report = correct_files(
+                    [self.source], PipelineOptions(), self.root, "导出",
+                )
+                self.assertIn("16 位", report)
+                target = Path(pairs[0][1])
+                self.assertEqual(target.name, "导出" + ext)
+                result = load_image(target)
+                self.assertEqual(result.dtype, np.uint16)
+                self.assertEqual(result.shape, pixels.shape)
+                np.testing.assert_array_equal(result, load_image(self.cli()))
+                np.testing.assert_array_equal(load_image(self.source), pixels)
+                self.assertTrue(np.any(result % 257 != 0))
+                before, after = _compare(pairs, 0)
+                for display in (before, after):
+                    self.assertEqual(np.asarray(display).dtype, np.uint8)
+
+    def test_mask_preview_cache_respects_each_override_but_reuses_across_models(self):
+        with patch.dict(os.environ, NCC_DISABLE_CACHE=""):
+            for overrides in ({}, {"model": "llava"}, {"film_type": "negative"},
+                              {"film_type": "negative", "levels_percentile": "4"}):
+                self.web(detector_mode="vlm_api", warmth_style="none", **overrides)
+        previews = [
+            call.kwargs["json"]["messages"][0]["content"][1]["image_url"]["url"]
+            for call in self.post.call_args_list
+        ]
+        self.assertEqual(len(previews), 4)
+        self.assertEqual(previews[0], previews[1])
+        self.assertNotEqual(previews[1], previews[2])
+        self.assertNotEqual(previews[2], previews[3])
+
+    def test_mask_fallback_and_error_report_do_not_return_credentials(self):
+        self.post.return_value.ok = False
+        self.post.return_value.status_code = 401
+        self.post.return_value.json.return_value = {
+            "error": {"message": "invalid key temporary-key"},
+        }
+        for style in ("none", "natural"):
+            with redirect_stdout(StringIO()) as output:
+                pairs, report = self.web(detector_mode="vlm_api", provider="gemini",
+                                         warmth_style=style, api_key="temporary-key")
+            if style == "none":
+                self.assertTrue(pairs)
+                self.assertIn("回退到本地算法", report)
+            else:
+                self.assertFalse(pairs)
+                self.assertIn("校色失败", report)
+                self.assertIn("401", report)
+            self.assertNotIn("temporary-key", report + output.getvalue())
+
+    @unittest.skipUnless(find_spec("tifffile"), "需 tifffile")
+    def test_tiff_grayscale_rgba_and_missing_codec(self):
+        import tifffile
+
+        self.source = self.root / "scan.tiff"
+        gray = self.pixels[:, :, 0].astype(np.uint16) * 180
+        tifffile.imwrite(self.source, gray)
+        np.testing.assert_array_equal(load_image(self.source), np.repeat(gray[:, :, None], 3, axis=2))
+        rgba = np.stack([gray, gray + 1, gray + 2, gray + 3], axis=0)
+        tifffile.imwrite(self.source, rgba, photometric="rgb", planarconfig="separate")
+        np.testing.assert_array_equal(load_image(self.source), np.moveaxis(rgba[:3], 0, -1))
+        with patch.object(tifffile.TiffPage, "asarray", side_effect=ValueError("codec")):
+            pairs, report = self.web()
+        self.assertFalse(pairs)
+        self.assertIn("imagecodecs", report)
+        self.post.assert_not_called()

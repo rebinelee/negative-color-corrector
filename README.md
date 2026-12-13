@@ -314,6 +314,8 @@ AI 模型判断以下维度：
 | `core/credential_store.py` | ✅ API Key 安全存储 |
 | `core/config_manager.py` | ✅ JSON5 配置管理 |
 | `core/model_provider.py` | ✅ 多 Provider 管理 |
+| `core/pipeline.py` | ✅ CLI 与 Web UI 共用的配置覆盖和服务路由 |
+| `core/image_io.py` | ✅ 共用 RGB 读写与 16 位 TIFF / PNG 导出 |
 | `main.py` | ✅ CLI 入口 |
 | `ui/app.py` | ✅ Gradio Web UI |
 
@@ -336,8 +338,8 @@ AI 模型判断以下维度：
 ## 快速开始
 
 ```bash
-# 安装依赖
-pip install numpy Pillow requests
+# 安装依赖，包含 16 位 TIFF 和 PNG 编解码
+python -m pip install -r requirements.txt
 
 # CLI 校色（负片，无色偏）
 python main.py scan.tiff -w none
@@ -355,7 +357,7 @@ python main.py ./scans/ -w none
 python main.py ./scans/ -r -w none
 
 # 指定导出文件名（仍保存到原目录的 _corrected/，适合对比测试）
-python main.py scan.tiff -w none --filename comparison_high.jpg
+python main.py scan.tiff -w none --filename comparison_high.tiff
 
 # 使用 VLM 模型做偏色分析（需 OpenRouter API Key）
 python main.py scan.tiff -w none -d vlm_api --model "openai/gpt-4o-mini"
@@ -386,9 +388,44 @@ python main.py scan.tiff -w none -d vlm_api --provider custom --model my-model
 # 使用 Gemini 偏色分析（需 Gemini API Key）
 python main.py scan.tiff -w none -d vlm_api --api-key YOUR_KEY --model gemini-2.0-flash --api-base https://generativelanguage.googleapis.com/v1beta/openai
 
-# Web UI（带 Gradio）
-pip install gradio
+# Web UI
+python -m pip install "gradio>=4.0"
 python main.py --gui
+```
+
+### Web UI 与配置
+
+打开 [本机校色页面](http://127.0.0.1:7860)，选择图片或整个文件夹（含子目录），每批最多 40 张。点击「开始校色」后可切换图片对比原图和结果。「下载原位深结果」提供原分辨率文件。网页预览为 8 位，最长边 1600 像素。
+
+Web UI 和 CLI 每批都重新读取 `~/.negative-corrector/config.json5`，也可以用环境变量 `NCC_CONFIG_PATH` 指向其他配置文件。首次使用会生成默认文件。两端共用同一套配置解析、服务路由和校色引擎。
+
+- 下拉框选择「跟随配置」、数字或文本留空时沿用配置。显式选择 `auto`、关闭暖调、输入 `0` 等都会覆盖对应字段。「恢复配置文件设置」清除页面覆盖项。页面操作不会改写已有配置。
+- 胶片、暖调开关、风格、强度和色阶裁剪来自 `correction`。检测方式、迭代次数、偏色容忍度、服务商、模型、思考强度、地址和超时来自 `detector`。超时对色罩分析和最终偏色检测均生效。
+- 选择「无色偏」会跳过最终偏色检测。关闭「叠加暖调」只关闭风格叠加。即使最终检测选择启发式算法，已配置可用密钥时仍会发送预览图进行色罩分析。显式选择视觉模型 API 和 Ollama 可免密运行。
+- 自动选择服务商时先按 API 地址匹配，再按模型名推断。只读取目标服务的密钥。切换服务时如需忽略 `detector.api_base`，勾选「地址留空时改用所选服务的默认地址」。自定义服务默认使用 `providers.custom_api_base`。
+- 保存的自定义密钥仅用于同协议、主机和端口的地址。切换到其他来源时，请输入该服务对应的临时密钥。页面不显示已保存密钥，临时密钥在本批次结束或修改服务、地址、模型时清空。
+- 单张可修改导出文件名，留空沿用原名。16 位结果支持 TIFF 或 PNG。勾选「批量处理时同时生成 ZIP」可一次下载全部成功结果。浏览器通过下载保存文件，CLI 仍默认写入输入目录下的 `_corrected/`。
+
+例如，使用本地 OpenAI 兼容服务时，可将以下配置写入 `config.json5`，并在启动程序前设置环境变量 `NCC_API_KEY`。
+
+```json5
+{
+  providers: {
+    custom_api_base: "http://localhost:8000/v1",
+    custom_api_key: "${NCC_API_KEY}",
+  },
+  detector: {
+    mode: "vlm_api",
+    provider: "custom",
+    model: "my-vision-model",
+    timeout: 60,
+  },
+  correction: {
+    film_type: "negative",
+    warmth_style: "none",
+    levels_percentile: 0.2,
+  },
+}
 ```
 
 ### 预处理缓存
@@ -397,14 +434,14 @@ python main.py --gui
 
 ```text
 ~/.negative-corrector/cache/preprocess/
-├─ preprocess-v3.db       # 原图 hash -> 预处理预览 JPEG
+├─ preprocess-v3.db       # 原图与预处理参数的 hash -> 预处理预览 JPEG
 ├─ preprocess-v3.db-wal   # SQLite WAL（运行时出现）
 └─ preprocess-v3.db-shm
 ```
 
 缓存内容是已经反相并预校色的 8-bit VLM 预览图（最长边 2048、JPEG q90），不是最终输出。预览只用于定位中性灰区域，返回坐标会归一化，最终 RGB 仍从原始全分辨率反相图采样；因此无需保留原图细节。相比旧版 4096/q92，单张缓存通常小 3–10 倍。命中后仍会执行反相，缓存只替代预览图的重复生成。
 
-缓存在反相前按原图像素内容查询，键不包含模型、Provider、思考强度。不同模型会复用同一份预处理结果，但仍会分别调用各自模型。缓存默认上限 1024 MB，超出后按最久未用顺序淘汰：
+缓存在反相前按原图像素、胶片类型和色阶裁剪比例查询。改变反相方式或裁剪比例会生成新预览。仅更换模型、Provider 或思考强度会复用预览，仍会分别调用各自模型。缓存默认上限 1024 MB，超出后按最久未用顺序淘汰。
 
 ```powershell
 $env:NCC_CACHE_MAX_MB = "512"
@@ -418,8 +455,7 @@ $env:NCC_DISABLE_CACHE = "1"
 
 ### 暖调风格选项
 
-> 当前版本暖调功能暂时禁用（`correction.warmth_enabled = false`）。
-> 即使选择下面的风格，实际输出也不会叠加暖调；后续启用时改为 `true` 即可。
+> 默认关闭暖调叠加。可在配置中设置 `correction.warmth_enabled = true`，也可以在网页上临时开启。
 
 | 参数 | 效果 | R调整 | G调整 | B调整 |
 |------|------|-------|-------|-------|

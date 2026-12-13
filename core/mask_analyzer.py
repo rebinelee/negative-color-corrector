@@ -177,8 +177,12 @@ Return 1-3 credible regions. Return {"regions": []} only when no credible
     try:
         use_cache = cache_enabled()
         photo_key = vlm_config.get("photo_key")
-        if not photo_key:
-            photo_key = build_photo_cache_key(image)
+        if use_cache and not photo_key:
+            # 直接调用时，image 已是待分析的正像。
+            photo_key = build_photo_cache_key(
+                image, film_type="positive",
+                levels_percentile=vlm_config.get("levels_percentile", 0.2),
+            )
 
         if "cached_preprocessed_jpeg" in vlm_config:
             cached_jpeg = vlm_config.get("cached_preprocessed_jpeg")

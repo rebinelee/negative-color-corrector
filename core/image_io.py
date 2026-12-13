@@ -1,0 +1,103 @@
+"""CLI 和 Web UI 共用的原图读写。只在显示预览时降到 8 位。"""
+
+import os
+from pathlib import Path, PureWindowsPath
+
+import numpy as np
+from PIL import Image
+
+BATCH_LIMIT = 40
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tiff", ".tif", ".bmp", ".webp"}
+
+
+def _read_tiff(path: Path) -> np.ndarray:
+    try:
+        import tifffile
+    except ImportError:
+        with Image.open(path) as image:
+            if max(image.tag_v2.get(258, (8,))) > 8:
+                raise RuntimeError("无损读取 16-bit TIFF 需要安装 tifffile 和 imagecodecs")
+            return np.array(image.convert("RGB"))
+
+    with tifffile.TiffFile(path) as tiff:
+        page = tiff.pages[0]
+        try:
+            pixels = page.asarray()
+        except Exception as exc:
+            if page.bitspersample == 16:
+                raise RuntimeError(
+                    "无法无损读取 16-bit TIFF，请检查文件并安装 imagecodecs"
+                ) from exc
+            with Image.open(path) as image:
+                return np.array(image.convert("RGB"))
+        if page.planarconfig == 2 and pixels.ndim == 3:
+            pixels = np.moveaxis(pixels, 0, -1)
+        return pixels
+
+
+def read_rgb(path: str) -> np.ndarray:
+    """按原始位深读取 RGB 像素。"""
+    source = Path(path)
+    ext = source.suffix.lower()
+    if ext in (".tiff", ".tif"):
+        pixels = _read_tiff(source)
+    else:
+        # Pillow 打开 16 位 RGB PNG 时会静默降位深，从 IHDR 读取原始位深。
+        is_png16 = False
+        if ext == ".png":
+            with source.open("rb") as stream:
+                is_png16 = stream.read(25)[24:] == b"\x10"
+        if is_png16:
+            try:
+                import imagecodecs
+            except ImportError as exc:
+                raise RuntimeError("无损读取 16-bit PNG 需要安装 imagecodecs") from exc
+            pixels = imagecodecs.png_decode(source.read_bytes())
+        else:
+            with Image.open(source) as image:
+                pixels = np.array(image.convert("RGB"))
+
+    if pixels.ndim == 3 and pixels.shape[2] in (1, 2):
+        pixels = pixels[:, :, 0]  # 灰度或灰度加 Alpha
+    if pixels.ndim == 2:
+        pixels = np.repeat(pixels[:, :, None], 3, axis=2)
+    elif pixels.ndim == 3 and pixels.shape[2] == 4:
+        pixels = pixels[:, :, :3]
+    if pixels.ndim != 3 or pixels.shape[2] != 3:
+        raise ValueError("仅支持 RGB、RGBA 或灰度图片")
+    return pixels
+
+
+def load_image(path: str) -> np.ndarray:
+    """8 位沿用 CLI 的 float32 输入，16 位保留 uint16 供引擎判断位深。"""
+    pixels = read_rgb(path)
+    return pixels.astype(np.float32) if pixels.dtype == np.uint8 else pixels
+
+
+def save_image(path: str, pixels: np.ndarray) -> None:
+    """按扩展名保存引擎输出，防止 16 位数据被截断或写入错误格式。"""
+    target = Path(path)
+    if pixels.dtype == np.uint16:
+        if target.suffix.lower() in (".tif", ".tiff"):
+            import tifffile
+            tifffile.imwrite(target, pixels, photometric="rgb")
+        elif target.suffix.lower() == ".png":
+            import imagecodecs
+            target.write_bytes(imagecodecs.png_encode(pixels))
+        else:
+            raise ValueError("保留 16 位色深需要使用 .tif、.tiff 或 .png 扩展名")
+    else:
+        Image.fromarray(pixels).save(target)
+
+
+def normalize_output_filename(output_filename: str, input_path: str) -> str:
+    """校验导出文件名；未写扩展名时沿用输入图片的扩展名。"""
+    filename = output_filename.strip()
+    if not filename:
+        raise ValueError("导出文件名不能为空")
+    if (os.path.basename(filename) != filename or PureWindowsPath(filename).name != filename
+            or filename in (".", "..") or ":" in filename):
+        raise ValueError("导出文件名不能包含目录或盘符")
+    if not os.path.splitext(filename)[1]:
+        filename += os.path.splitext(input_path)[1]
+    return filename

@@ -1,6 +1,5 @@
 import os
 import unittest
-from argparse import Namespace
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,18 +10,19 @@ from PIL import Image
 from core.cast_detector import _call_vlm_api
 from core.config_manager import AppConfig
 from core.model_provider import PROVIDERS
-from main import _resolve_vlm, main
+from core.pipeline import PipelineOptions, resolve_vlm
+from main import main
 
 
 class ProviderRoutingTests(unittest.TestCase):
     def setUp(self):
         self.cfg = AppConfig()
-        self.args = Namespace(provider="auto", model=None, api_key="", api_base="")
+        self.args = PipelineOptions()
         self.manager = Mock()
         self.manager.get_api_key.side_effect = lambda provider: provider + "-key"
 
     def resolve(self):
-        return _resolve_vlm(self.args, self.cfg, self.manager)
+        return resolve_vlm(self.args, self.cfg, self.manager)
 
     def test_auto_uses_only_model_provider_key(self):
         for model, provider in [

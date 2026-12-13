@@ -1,0 +1,127 @@
+"""CLI 和 Web UI 共用的校色配置。每批读取一次，覆盖值不写回配置文件。"""
+
+from dataclasses import dataclass, field
+from typing import Optional
+
+from .config_manager import AppConfig, ConfigManager
+from .engine import CorrectionConfig
+from .model_provider import PROVIDERS, api_origin, provider_for_base
+
+
+@dataclass
+class PipelineOptions:
+    """None 代表沿用配置。auto、False、0 和显式指定的默认值都是有效覆盖。"""
+    film_type: Optional[str] = None
+    warmth_style: Optional[str] = None
+    warmth_enabled: Optional[bool] = None
+    warmth_strength: Optional[float] = None
+    levels_percentile: Optional[float] = None
+    detector_mode: Optional[str] = None
+    max_iterations: Optional[int] = None
+    cast_threshold: Optional[float] = None
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    api_base: Optional[str] = None
+    api_key: Optional[str] = field(default=None, repr=False)
+    reasoning_effort: Optional[str] = None
+    timeout: Optional[int] = None
+
+
+def resolve_vlm(options: PipelineOptions, cfg: AppConfig, cfg_mgr: ConfigManager,
+                *, require_vlm: bool = False) -> tuple[str, str, str]:
+    """先确定目标服务，再读取该服务的密钥。"""
+
+    configured = cfg.detector.provider or "auto"
+    provider_id = options.provider or configured
+    model = options.model or cfg.detector.model
+    base = cfg.detector.api_base if options.api_base is None else options.api_base
+    if base and not base.strip():
+        raise ValueError("API 地址不能仅包含空白字符")
+    base = base.strip()
+    target = provider_for_base(base) if base else None
+    if provider_id == "auto":
+        if target:
+            provider_id = target
+        elif "/" in model:
+            provider_id = "openrouter"
+        elif "deepseek" in model.lower():
+            provider_id = "deepseek"
+        elif "gemini" in model.lower():
+            provider_id = "gemini"
+        else:
+            provider_id = "openai"
+    elif provider_id not in PROVIDERS:
+        raise ValueError(f"未知 Provider: {provider_id}")
+
+    provider = PROVIDERS[provider_id]
+    if not base and provider_id == "custom":
+        base = (cfg.providers.custom_api_base or "").strip()
+        if not base:
+            raise ValueError("Custom Provider 需要 API 地址（--api-base 或 providers.custom_api_base）")
+        target = provider_for_base(base)
+    # Ollama 的本地别名、局域网主机和非默认端口都属于非预置地址。
+    if target and target != provider_id and not (provider_id == "ollama" and target == "custom"):
+        raise ValueError(
+            f"API 地址与 Provider {provider_id} 不匹配，请检查 API 地址（--api-base 或 detector.api_base）。"
+            "使用第三方代理时请配置 custom Provider 和对应密钥。"
+        )
+    if options.model is None and provider.default_model and (
+        model == PROVIDERS["openrouter"].default_model
+        or (options.provider not in (None, "auto") and provider_id != configured)
+    ):
+        model = provider.default_model
+    key = (options.api_key or "").strip()
+    if not key and provider.requires_key:
+        if provider_id == "custom":
+            # 临时覆盖地址不能成为已保存密钥的信任依据。
+            saved_base = (cfg.providers.custom_api_base or cfg.detector.api_base or "").strip()
+            if not saved_base or api_origin(saved_base) != api_origin(base):
+                raise ValueError("自定义地址与已保存的密钥来源不匹配，请指定对应的 API Key（--api-key）")
+        key = (cfg_mgr.get_api_key(provider_id) or "").strip()
+        if require_vlm and not key:
+            raise ValueError(f"{provider.label} 缺少 API Key，请配置该服务的密钥或使用 --api-key")
+    return model, base or provider.base_url, key
+
+
+def build_correction_config(
+    cfg_mgr: ConfigManager, options: PipelineOptions,
+) -> tuple[CorrectionConfig, str]:
+    """加载配置，绑定服务与密钥。可选 VLM 不可用时保留本地校色并返回提示。"""
+    cfg_mgr.init_default_config()
+    cfg = cfg_mgr.load()
+    correction, detector = cfg.correction, cfg.detector
+
+    def use(value, configured):
+        return configured if value is None else value
+
+    mode = use(options.detector_mode, detector.mode)
+    timeout = use(options.timeout, detector.timeout)
+    required = mode == "vlm_api"
+    warning = ""
+    try:
+        if timeout <= 0:
+            raise ValueError("模型请求超时必须大于 0 秒")
+        model, base, key = resolve_vlm(options, cfg, cfg_mgr, require_vlm=required)
+    except ValueError as exc:
+        if required:
+            raise ValueError(f"Provider 配置错误: {exc}") from exc
+        warning = f"已禁用可选 VLM，继续离线校色: {exc}"
+        model, base, key = "", "", ""
+
+    return CorrectionConfig(
+        film_type=use(options.film_type, correction.film_type),
+        warmth_style=use(options.warmth_style, correction.warmth_style),
+        warmth_enabled=use(options.warmth_enabled, correction.warmth_enabled),
+        warmth_strength=use(options.warmth_strength, correction.warmth_strength),
+        levels_percentile=use(options.levels_percentile, correction.levels_percentile),
+        detector_mode=mode,
+        max_iterations=use(options.max_iterations, detector.max_iterations),
+        cast_threshold=use(options.cast_threshold, detector.cast_threshold),
+        vlm_api_key=key,
+        vlm_api_base=base,
+        # 显式启用 VLM 时，只有免密服务商能通过 resolve_vlm 的空密钥校验。
+        vlm_allow_keyless=required and not key,
+        vlm_model=model,
+        vlm_timeout=timeout,
+        vlm_reasoning_effort=use(options.reasoning_effort, detector.reasoning_effort),
+    ), warning
