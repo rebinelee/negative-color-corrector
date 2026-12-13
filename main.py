@@ -97,7 +97,7 @@ def main():
         sys.exit(1)
 
     # 展开文件夹输入为图片文件列表
-    args.input = _expand_inputs(args.input, args.recursive)
+    args.input, skipped = _expand_inputs(args.input, args.recursive)
 
     if not args.input:
         print("[NCC] 错误: 输入路径中未找到图片文件")
@@ -119,12 +119,15 @@ def main():
         except ValueError as e:
             parser.error(str(e))
 
-    _run_cli(args)
+    failed = _run_cli(args)
+    if failed or skipped:
+        sys.exit(1)
 
 
-def _expand_inputs(inputs: list[str], recursive: bool) -> list[str]:
-    """将输入路径中的文件夹展开为图片文件列表"""
+def _expand_inputs(inputs: list[str], recursive: bool) -> tuple[list[str], int]:
+    """返回展开后的图片列表和未找到的输入路径数。"""
     result = []
+    skipped = 0
     for path in inputs:
         if os.path.isfile(path):
             result.append(path)
@@ -140,12 +143,13 @@ def _expand_inputs(inputs: list[str], recursive: bool) -> list[str]:
                     if os.path.isfile(full) and os.path.splitext(f)[1].lower() in IMAGE_EXTENSIONS:
                         result.append(full)
         else:
-            print(f"[NCC] 警告: 路径不存在，已跳过: {path}")
-    return result
+            skipped += 1
+            print(f"[NCC] 路径不存在，已跳过: {path}", file=sys.stderr)
+    return result, skipped
 
 
-def _run_cli(args):
-    """CLI 模式执行校色（支持单张和批量）"""
+def _run_cli(args) -> int:
+    """处理全部图片，返回失败张数。"""
     from core import ConfigManager, Engine
 
     options = PipelineOptions(
@@ -173,6 +177,7 @@ def _run_cli(args):
     inputs = args.input  # 可能有多张图
     is_batch = len(inputs) > 1
     total = len(inputs)
+    failed = 0
 
     if is_batch:
         print(f"\n{'='*50}")
@@ -217,12 +222,14 @@ def _run_cli(args):
                 print(f"[NCC] 已保存: {output_path}")
 
         except Exception as e:
-            print(f"[NCC] 处理失败 [{idx}/{total}] {input_path}: {e}")
+            failed += 1
+            print(f"[NCC] 处理失败 [{idx}/{total}] {input_path}: {e}", file=sys.stderr)
 
     if is_batch:
         print(f"\n{'='*50}")
-        print(f"  批量处理完成 ({total} 张)")
+        print(f"  批量处理完成 (成功 {total - failed} 张，失败 {failed} 张)")
         print(f"{'='*50}\n")
+    return failed
 
 
 def _default_output(input_path: str, output_filename: str = "") -> str:
