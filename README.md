@@ -73,7 +73,7 @@
 
 **色罩补偿的核心是找到一处「真实中性灰」作为参考。** 采样逐级回退：
 
-策略 A — VLM 定位中性灰（已配置 API Key 时为首选）：
+策略 A — VLM 定位中性灰（已配置 API Key 或显式启用无密钥 Ollama 时为首选）：
 ```
 1. 用非 VLM 算法对反相图做预校色（通道补偿 + 智能色阶），
    生成一张已白平衡的 8-bit 预览图；
@@ -373,8 +373,12 @@ python main.py scan.tiff -w none -d vlm_api --provider openai
 python main.py scan.tiff -w none -d vlm_api --provider deepseek
 # DeepSeek 默认模型: deepseek-flash；Key 可用环境变量 DEEPSEEK_API_KEY
 
-# 本地 Ollama（无需 API Key）
+# 本地 Ollama（无需 API Key，默认地址 http://localhost:11434/v1）
+# -w none 只用模型定位中性灰，跳过最终偏色检测
 python main.py scan.tiff -w none -d vlm_api --provider ollama --model llava
+
+# 同时使用 Ollama 定位中性灰和检测最终偏色
+python main.py scan.tiff -w natural -d vlm_api --provider ollama --model llava
 
 # 自定义 OpenAI 兼容接口（配合 config.json5 的 custom_api_base）
 python main.py scan.tiff -w none -d vlm_api --provider custom --model my-model

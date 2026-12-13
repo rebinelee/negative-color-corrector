@@ -52,7 +52,8 @@ def analyze_mask(image: np.ndarray, vlm_config: Optional[dict] = None) -> MaskRe
     _h, _w = image.shape[:2]
 
     # ── 策略 A: 算法预校色 → VLM 定位中性灰 ──
-    if vlm_config and vlm_config.get("api_key"):
+    if vlm_config and (vlm_config.get("api_key") or
+                       (vlm_config.get("allow_keyless") and vlm_config.get("api_base"))):
         vlm_result = _vlm_find_neutral_gray(image, vlm_config)
         if vlm_result is not None:
             return vlm_result

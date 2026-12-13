@@ -34,11 +34,12 @@ class CorrectionConfig:
     max_iterations: int = 10           # AI反馈最大迭代次数
     cast_threshold: float = 0.15       # 偏色容忍度 (低于此值视为OK)
     detector_mode: str = "auto"        # "heuristic" | "onnx" | "vlm_api" | "auto"
-    # VLM API 配置（仅在 detector_mode="vlm_api" 时使用）
+    # VLM 色罩分析和偏色检测共用的 API 配置
     vlm_api_key: str = ""
     vlm_api_base: str = ""
     vlm_model: str = "openai/gpt-4o-mini"
     vlm_reasoning_effort: str = "auto"
+    vlm_allow_keyless: bool = False
 
 
 @dataclass
@@ -94,7 +95,10 @@ class Engine:
         # 预处理缓存按照片内容命中，必须在反相前查询。
         photo_key = None
         cached_preprocessed_jpeg = None
-        if self.config.vlm_api_key and cache_enabled():
+        use_vlm_mask = bool(self.config.vlm_api_key) or (
+            self.config.vlm_allow_keyless and bool(self.config.vlm_api_base)
+        )
+        if use_vlm_mask and cache_enabled():
             photo_key = build_photo_cache_key(image)
             cached_preprocessed_jpeg = load_preprocessed_jpeg(photo_key)
             if cached_preprocessed_jpeg is not None:
@@ -113,10 +117,11 @@ class Engine:
 
         # ── Step 2: 色罩分析 ──
         vlm_cfg = None
-        if self.config.vlm_api_key:
+        if use_vlm_mask:
             vlm_cfg = {
                 "api_base": self.config.vlm_api_base,
                 "api_key": self.config.vlm_api_key,
+                "allow_keyless": self.config.vlm_allow_keyless,
                 "model": self.config.vlm_model,
                 "timeout": 30,
                 "reasoning_effort": self.config.vlm_reasoning_effort,

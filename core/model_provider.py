@@ -7,6 +7,7 @@
 
 from dataclasses import dataclass, field
 from typing import Optional
+from urllib.parse import urlsplit
 import requests
 
 
@@ -66,7 +67,7 @@ PROVIDERS = {
     "ollama": Provider(
         id="ollama",
         label="Ollama (本地)",
-        base_url="http://localhost:11434",
+        base_url="http://localhost:11434/v1",
         api_key_env="",
         requires_key=False,
         default_model="llava",
@@ -79,6 +80,23 @@ PROVIDERS = {
         default_model="",
     ),
 }
+
+
+def api_origin(base: str) -> tuple[str, str, int]:
+    url = urlsplit(base)
+    if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
+        raise ValueError("API 地址必须是有效的 HTTP(S) 地址，且不能包含用户凭据")
+    default_port = 443 if url.scheme == "https" else 80
+    return url.scheme, url.hostname, default_port if url.port is None else url.port
+
+
+def provider_for_base(base: str) -> str:
+    """按协议、主机和端口匹配，避免把代理路径或相似域名当作官方服务。"""
+    origin = api_origin(base)
+    for provider in PROVIDERS.values():
+        if provider.base_url and origin == api_origin(provider.base_url):
+            return provider.id
+    return "custom"
 
 
 # ─── 用户配置（持久化） ──────────────────────────────────
