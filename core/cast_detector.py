@@ -15,6 +15,7 @@ import os
 import requests
 import numpy as np
 from PIL import Image
+from .model_provider import PROVIDERS, provider_for_base
 
 # ─── 数据类型 ──────────────────────────────────────────────
 
@@ -472,26 +473,15 @@ def _call_vlm_api(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    # 检测是否是 OpenRouter（需要额外 header）
-    is_openrouter = "openrouter" in model or "openrouter" in api_base
+    base = ((api_base or "").strip() or PROVIDERS["openrouter"].base_url).rstrip("/")
+    is_openrouter = provider_for_base(base) == "openrouter"
     if is_openrouter:
         headers["HTTP-Referer"] = "https://github.com/rebinelee/negative-color-corrector"
         headers["X-Title"] = "Negative Color Corrector"
 
     effort = _normalize_reasoning_effort(reasoning_effort)
 
-    # 推理模型（reasoning model）会先输出大段思考再给答案，
-    # 固定 256 个 token 会被思考过程耗尽，导致 content 为空。
-    # max_tokens 只是上限，普通模型不会因此多计费。
-    reasoning_keywords = ("luna", "terra", "sol", "thinking",
-                          "reason", "o1", "o3", "o4", "r1",
-                          "deepseek-r", "qwen3")
-    if any(k in model.lower() for k in reasoning_keywords):
-        max_tokens = 8192
-    else:
-        max_tokens = 4096
-
-    # 构建请求体
+    # 输出长度和采样温度使用 API 默认值，避免模型间参数不兼容。
     payload = {
         "model": model,
         "messages": [
@@ -508,15 +498,13 @@ def _call_vlm_api(
                 ],
             }
         ],
-        "max_tokens": max_tokens,
-        "temperature": 0.1,
         "response_format": {"type": "json_object"},
     }
     if effort:
         if effort == "off":
             if is_openrouter:
                 payload["reasoning"] = {"enabled": False}
-            elif _is_gemini_api(api_base, model):
+            elif _is_gemini_api(base, model):
                 if "gemini-3.5" in model.lower():
                     # Gemini 3.5 Flash Lite 不接受 "none"；minimal 是最低档。
                     payload["reasoning_effort"] = "minimal"
@@ -530,7 +518,6 @@ def _call_vlm_api(
             payload["reasoning_effort"] = effort
 
     # 确定 API URL
-    base = api_base.rstrip("/") if api_base else "https://openrouter.ai/api/v1"
     url = f"{base}/chat/completions"
 
     # 发送请求
@@ -550,30 +537,43 @@ def _call_vlm_api(
         raise RuntimeError(
             f"VLM API 错误 {resp.status_code}: {err_msg}"
         )
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise RuntimeError(
+            f"VLM API 响应不是有效 JSON（HTTP {resp.status_code}），请检查 API 地址或代理"
+        ) from exc
 
-    # 提取响应文本
-    content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-    if not content:
-        msg = data.get("choices", [{}])[0].get("message", {})
-        if msg.get("reasoning"):
-            raise ValueError(
-                "API 响应为空（模型推理 token 耗尽）——"
-                "当前模型是推理模型，需增大 max_tokens"
-            )
-        raise ValueError("API 响应为空")
+    if not isinstance(data, dict):
+        raise RuntimeError("VLM API 响应格式错误，预期为 JSON 对象")
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise RuntimeError("VLM API 未返回有效的 choices 列表")
+    choice = choices[0]
+    if not isinstance(choice, dict) or not isinstance(choice.get("message"), dict):
+        raise RuntimeError("VLM API 响应缺少有效的 choices[0].message")
+    msg = choice["message"]
+    content = msg.get("content")
+    if content is not None and not isinstance(content, str):
+        raise RuntimeError("VLM API 响应的 message.content 应为文本")
 
     # 尝试提取 JSON（模型可能返回 markdown 包裹的 JSON）
-    content = content.strip()
+    content = (content or "").strip()
     if content.startswith("```"):
         # 去掉 markdown 代码块
         lines = content.split("\n")
         content = "\n".join(
             line for line in lines
             if not line.startswith("```")
-        )
+        ).strip()
 
-    return content.strip()
+    if not content:
+        if msg.get("reasoning"):
+            raise RuntimeError(
+                "API 仅返回推理内容，未返回最终答案，请检查服务端输出限制"
+            )
+        raise RuntimeError("VLM API 未返回有效的回答文本")
+    return content
 
 
 def _normalize_reasoning_effort(value: str) -> str:

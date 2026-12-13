@@ -155,6 +155,47 @@ def _expand_inputs(inputs: list[str], recursive: bool) -> list[str]:
     return result
 
 
+def _resolve_vlm(args, cfg, cfg_mgr):
+    """先确定目标服务，再读取该服务的密钥。"""
+    from core.model_provider import PROVIDERS, provider_for_base
+
+    configured = cfg.detector.provider or "auto"
+    provider_id = configured if args.provider == "auto" else args.provider
+    model = args.model or cfg.detector.model
+    base = (args.api_base or cfg.detector.api_base or "").strip()
+    if provider_id == "auto":
+        if base:
+            provider_id = provider_for_base(base)
+        elif "/" in model:
+            provider_id = "openrouter"
+        elif "deepseek" in model.lower():
+            provider_id = "deepseek"
+        elif "gemini" in model.lower():
+            provider_id = "gemini"
+        else:
+            provider_id = "openai"
+    elif provider_id not in PROVIDERS:
+        raise ValueError(f"未知 Provider: {provider_id}")
+
+    provider = PROVIDERS[provider_id]
+    if not base and provider_id == "custom":
+        base = (cfg.providers.custom_api_base or "").strip()
+        if not base:
+            raise ValueError("Custom Provider 需要 --api-base 或 providers.custom_api_base")
+    if base and provider_for_base(base) != provider_id:
+        raise ValueError(
+            f"API 地址与 Provider {provider_id} 不匹配，请检查 --api-base 或 detector.api_base。"
+            "使用第三方代理时请配置 custom Provider 和对应密钥。"
+        )
+    if args.model is None and provider.default_model and (
+        model == PROVIDERS["openrouter"].default_model
+        or (args.provider != "auto" and provider_id != configured)
+    ):
+        model = provider.default_model
+    key = args.api_key or cfg_mgr.get_api_key(provider_id)
+    return model, base or provider.base_url, key
+
+
 def _run_cli(args):
     """CLI 模式执行校色（支持单张和批量）"""
     from core import (
@@ -174,62 +215,15 @@ def _run_cli(args):
     warmth_strength = args.strength if args.strength != 1.0 else cfg.correction.warmth_strength
     levels_percentile = args.percentile if args.percentile != 0.2 else cfg.correction.levels_percentile
     detector_mode = args.detector if args.detector != "auto" else cfg.detector.mode
-    # ── Provider 解析: CLI --provider > 配置文件 detector.provider > auto ──
-    from core.model_provider import PROVIDERS
-    provider_id = args.provider
-    if provider_id == "auto":
-        provider_id = getattr(cfg.detector, "provider", "auto") or "auto"
-    if provider_id not in PROVIDERS:
-        provider_id = "auto"
-    configured_provider = getattr(cfg.detector, "provider", "auto") or "auto"
-
-    model = args.model or cfg.detector.model
-    if (
-        args.model is None
-        and provider_id != "auto"
-        and (
-            provider_id != configured_provider
-            or cfg.detector.model == "openai/gpt-4o-mini"
-        )
-    ):
-        model = PROVIDERS[provider_id].default_model
+    try:
+        model, api_base, api_key = _resolve_vlm(args, cfg, cfg_mgr)
+    except ValueError as exc:
+        sys.exit(f"[NCC] Provider 配置错误: {exc}")
     reasoning_effort = (
         args.reasoning_effort
         if args.reasoning_effort is not None
         else cfg.detector.reasoning_effort
     )
-
-    if provider_id == "auto":
-        # 自动模式: Key 优先级 openrouter > openai > gemini > custom
-        api_key = (args.api_key
-                   or cfg_mgr.get_api_key("openrouter")
-                   or cfg_mgr.get_api_key("openai")
-                   or cfg_mgr.get_api_key("gemini")
-                   or cfg_mgr.get_api_key("deepseek")
-                   or cfg_mgr.get_api_key("custom"))
-        # api_base: 用户指定 > 配置文件 > 根据模型名自动推断
-        api_base = args.api_base or cfg.detector.api_base
-        if not api_base and api_key:
-            model_lower = model.lower()
-            if "/" in model:
-                # OpenRouter 风格模型名 (provider/model)，默认走 OpenRouter
-                api_base = PROVIDERS["openrouter"].base_url
-            elif "deepseek" in model_lower:
-                api_base = PROVIDERS["deepseek"].base_url
-            elif "gemini" in model_lower:
-                api_base = PROVIDERS["gemini"].base_url
-            else:
-                api_base = PROVIDERS["openai"].base_url
-    else:
-        # 显式 Provider: Key / API 地址 / 默认模型都由它决定
-        provider = PROVIDERS[provider_id]
-        api_key = args.api_key or cfg_mgr.get_api_key(provider_id)
-        if provider_id == "custom":
-            api_base = (args.api_base or cfg.detector.api_base
-                        or cfg.providers.custom_api_base)
-        else:
-            api_base = (args.api_base or cfg.detector.api_base
-                        or provider.base_url)
     max_iter = args.max_iter if args.max_iter != 10 else cfg.detector.max_iterations
     threshold = args.threshold if args.threshold != 0.15 else cfg.detector.cast_threshold
 
