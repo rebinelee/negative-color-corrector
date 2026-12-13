@@ -1,0 +1,8 @@
+# 仅用于 Python 3.11 最低版本启动测试，不限制正常安装时的新版 Gradio。
+gradio==4.22.0
+huggingface-hub<1
+fastapi<0.113
+pydantic<2.11
+httpx<0.28
+numpy<2
+requests

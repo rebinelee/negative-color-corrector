@@ -14,7 +14,7 @@ imagecodecs>=2023.7.10  # LZW/Deflate 压缩的 16-bit TIFF 解码；缺失时 1
 # cryptography>=41.0  # 加密文件
 
 # Web UI（可选）
-# gradio>=4.0
+# gradio>=4.22.0
 
 # ONNX 偏色检测（可选）
 # onnxruntime>=1.15

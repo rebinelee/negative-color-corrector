@@ -248,7 +248,7 @@ def _launch_gui():
         launch()
     except ImportError as e:
         print(f"[NCC] GUI 启动失败: {e}")
-        print("[NCC] 请安装 Web UI 依赖: pip install gradio")
+        print('[NCC] 请安装 Web UI 依赖: python -m pip install "gradio>=4.22.0"')
         sys.exit(1)
 
 

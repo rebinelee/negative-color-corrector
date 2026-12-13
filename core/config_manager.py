@@ -97,26 +97,50 @@ def resolve_env_vars(value: str) -> str:
 _QUOTED_STRING = r'"(?:\\.|[^"\\])*"' + "|" + r"'(?:\\.|[^'\\])*'"
 
 
-def _to_json(text: str) -> str:
+def _to_json(text: str) -> tuple[str, list[int]]:
+    """转为标准 JSON，并记录每个输出字符（含文件末尾）在原文中的位置。"""
     def strip_comment(match):
         token = match.group()
-        return " " if token.startswith("/") else token
-
-    def normalize(match):
-        token = match.group()
-        if token.startswith('"'):
-            return token
-        if token.startswith("'"):
-            value = token[1:-1].replace(r"\'", "'").replace('"', r'\"')
-            return '"' + value + '"'
-        if token == ",":
-            return ""
-        return json.dumps(token)  # 无引号的字段名
+        return re.sub(r"[^\n]", " ", token) if token.startswith("/") else token
 
     text = re.sub(_QUOTED_STRING + r"|//[^\n]*|/\*.*?\*/", strip_comment,
                   text, flags=re.DOTALL)
-    return re.sub(_QUOTED_STRING + r"|[a-zA-Z_]\w*(?=\s*:)|,(?=\s*[}\]])",
-                  normalize, text)
+    parts = []
+    positions = []
+    cursor = 0
+    pattern = _QUOTED_STRING + r"|[a-zA-Z_]\w*(?=\s*:)|,(?=\s*[}\]])"
+    for match in re.finditer(pattern, text):
+        token = match.group()
+        if token.startswith('"'):
+            continue
+        start, end = match.span()
+        parts.append(text[cursor:start])
+        positions.extend(range(cursor, start))
+        if token == ",":
+            parts.append(" ")
+            positions.append(start)
+        elif token.startswith("'"):
+            parts.append('"')
+            positions.append(start)
+            for char in re.finditer(r"\\.|.", token[1:-1], flags=re.DOTALL):
+                value = char.group()
+                pos = start + 1 + char.start()
+                if value == r"\'":
+                    value, pos = "'", pos + 1
+                elif value == '"':
+                    parts.append("\\")
+                    positions.append(pos)
+                parts.append(value)
+                positions.extend(range(pos, pos + len(value)))
+            parts.append('"')
+            positions.append(end - 1)
+        else:  # 为无引号的字段名补引号
+            parts.append('"' + token + '"')
+            positions.extend([start, *range(start, end), end - 1])
+        cursor = end
+    parts.append(text[cursor:])
+    positions.extend(range(cursor, len(text) + 1))
+    return "".join(parts), positions
 
 
 def _convert_keys_to_lowercase(obj):
@@ -137,22 +161,19 @@ def _camel_to_snake(name: str) -> str:
 
 
 def parse_json5(file_path: str) -> dict:
-    """解析 JSON5 配置文件为 Python dict
-
-    步骤:
-        1. 移除注释
-        2. 清理尾逗号
-        3. 转换为标准 JSON
-        4. json.loads
-    """
-    text = _to_json(Path(file_path).read_text(encoding="utf-8"))
+    """解析 JSON5 配置，语法错误的位置以原文件为准。"""
+    source = Path(file_path).read_text(encoding="utf-8")
+    text, positions = _to_json(source)
     try:
         data = json.loads(text) if text.strip() else {}
     except json.JSONDecodeError as exc:
         # 错误中只提示位置，避免将密钥输出到日志或回退到其他服务。
+        pos = positions[exc.pos]
+        line = source.count("\n", 0, pos) + 1
+        column = pos - source.rfind("\n", 0, pos)
         raise ValueError(
-            f"config.json5 解析失败，请检查第 {exc.lineno} 行第 {exc.colno} 列"
-        ) from exc
+            f"config.json5 解析失败，请检查第 {line} 行第 {column} 列"
+        ) from None
     if not isinstance(data, dict):
         raise ValueError("config.json5 顶层必须是对象")
     return _convert_keys_to_lowercase(data)

@@ -389,13 +389,22 @@ python main.py scan.tiff -w none -d vlm_api --provider custom --model my-model
 python main.py scan.tiff -w none -d vlm_api --api-key YOUR_KEY --model gemini-2.0-flash --api-base https://generativelanguage.googleapis.com/v1beta/openai
 
 # Web UI
-python -m pip install "gradio>=4.0"
-python main.py --gui
+python -m pip install "gradio>=4.22.0"
+python -X utf8 main.py --gui
 ```
 
 CLI 全部处理成功时退出码为 `0`。指定的输入路径不存在，或任一图片读取、校色、保存失败时，CLI 会向标准错误输出原因，继续处理其余图片，最后返回 `1`。批量处理会汇总实际处理的图片中成功和失败的张数。命令行参数用法错误返回 `2`。
 
 ### Web UI 与配置
+
+Web UI 最低支持 Gradio 4.22.0，建议新环境安装最新版。旧版 Gradio 在 Windows 上导入时可能按系统编码读取源码，启动时加上 `-X utf8` 可避免解码失败。
+
+在独立的 Python 3.11 虚拟环境中，可用以下命令复测最低版本。测试会启动本机服务，检查首页后关闭服务。
+
+```bash
+python -m pip install -r tests/requirements-gradio-min.txt
+python -X utf8 -m unittest discover -s tests -p test_gradio_startup.py
+```
 
 打开 [本机校色页面](http://127.0.0.1:7860)，选择图片或整个文件夹（含子目录），每批最多 40 张。点击「开始校色」后可切换图片对比原图和结果。「下载原位深结果」提供原分辨率文件。网页预览为 8 位，最长边 1600 像素。
 
