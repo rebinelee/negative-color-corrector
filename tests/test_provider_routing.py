@@ -1,3 +1,4 @@
+import os
 import unittest
 from argparse import Namespace
 from io import StringIO
@@ -93,24 +94,59 @@ class ProviderRoutingTests(unittest.TestCase):
         Image.new("RGB", (64, 64), (90, 100, 110)).save(source)
         self.manager.load.return_value = self.cfg
         argv = ["main.py", str(source), "-o", str(output), *args]
-        with patch("core.ConfigManager", return_value=self.manager), \
-                patch("sys.argv", argv), patch("sys.stdout", new_callable=StringIO), \
+        with patch.dict(os.environ, NCC_CACHE_DIR=folder), \
+                patch("core.ConfigManager", return_value=self.manager), \
+                patch("sys.argv", argv), patch("sys.stdout", new_callable=StringIO) as stdout, \
                 patch("sys.stderr", new_callable=StringIO) as stderr:
             main()
-        self.assertTrue(output.exists())
+        self.stdout = stdout.getvalue()
+        self.assertTrue(output.exists(), self.stdout)
         return stderr.getvalue()
 
     @patch("core.cast_detector.requests.post")
-    def test_ollama_request_uses_override_without_authorization(self, post):
+    def test_ollama_readme_command_uses_default_endpoint_for_mask_only(self, post):
         post.return_value.json.return_value = {
-            "choices": [{"message": {"content": '{"cast":"ok"}'}}]}
+            "choices": [{"message": {"content": '{"regions":[{"center":[0.5,0.5]}]}'}}]}
+        with TemporaryDirectory() as folder:
+            self.run_cli(folder, "-w", "none", "-d", "vlm_api",
+                         "--provider", "ollama", "--model", "llava")
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args[0], "http://localhost:11434/v1/chat/completions")
+        self.assertNotIn("Authorization", post.call_args.kwargs["headers"])
+        self.assertIn("vlm_gray", self.stdout)
+
+    @patch("core.cast_detector.requests.post")
+    def test_keyless_ollama_not_enabled_for_offline_mode(self, post):
+        for mode in ("heuristic", "auto"):
+            with self.subTest(mode=mode), TemporaryDirectory() as folder:
+                self.run_cli(folder, "-d", mode, "--provider", "ollama")
+        post.assert_not_called()
+
+    @patch("core.cast_detector.requests.post")
+    def test_keyless_ollama_mask_failure_falls_back_locally(self, post):
+        post.side_effect = ConnectionError("Ollama unavailable")
+        with TemporaryDirectory() as folder:
+            self.run_cli(folder, "-w", "none", "-d", "vlm_api", "--provider", "ollama")
+        self.assertEqual(post.call_count, 2)
+        self.assertRegex(self.stdout, r"色罩分析: (edge|global)")
+        for request in post.call_args_list:
+            self.assertEqual(request.args[0], "http://localhost:11434/v1/chat/completions")
+
+    @patch("core.cast_detector.requests.post")
+    def test_ollama_request_uses_override_without_authorization(self, post):
+        post.return_value.json.side_effect = [
+            {"choices": [{"message": {"content": '{"regions":[{"center":[0.5,0.5]}]}'}}]},
+            {"choices": [{"message": {"content": '{"cast":"ok"}'}}]},
+        ]
         base = "http://127.0.0.1:11434/v1"
         with TemporaryDirectory() as folder:
             self.run_cli(folder, "-d", "vlm_api", "-w", "natural",
                          "--provider", "ollama", "--api-base", base)
-        post.assert_called_once()
-        self.assertEqual(post.call_args.args[0], base + "/chat/completions")
-        self.assertNotIn("Authorization", post.call_args.kwargs["headers"])
+        self.assertEqual(post.call_count, 2)
+        self.assertIn("vlm_gray", self.stdout)
+        for request in post.call_args_list:
+            self.assertEqual(request.args[0], base + "/chat/completions")
+            self.assertNotIn("Authorization", request.kwargs["headers"])
 
     @patch("core.cast_detector.requests.post")
     def test_invalid_optional_provider_allows_offline_correction(self, post):

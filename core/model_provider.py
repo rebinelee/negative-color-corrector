@@ -67,7 +67,7 @@ PROVIDERS = {
     "ollama": Provider(
         id="ollama",
         label="Ollama (本地)",
-        base_url="http://localhost:11434",
+        base_url="http://localhost:11434/v1",
         api_key_env="",
         requires_key=False,
         default_model="llava",

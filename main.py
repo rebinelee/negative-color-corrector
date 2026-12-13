@@ -230,11 +230,12 @@ def _run_cli(args):
     warmth_strength = args.strength if args.strength != 1.0 else cfg.correction.warmth_strength
     levels_percentile = args.percentile if args.percentile != 0.2 else cfg.correction.levels_percentile
     detector_mode = args.detector if args.detector != "auto" else cfg.detector.mode
+    require_vlm = detector_mode == "vlm_api"
     try:
         model, api_base, api_key = _resolve_vlm(
-            args, cfg, cfg_mgr, require_vlm=detector_mode == "vlm_api")
+            args, cfg, cfg_mgr, require_vlm=require_vlm)
     except ValueError as exc:
-        if detector_mode == "vlm_api":
+        if require_vlm:
             sys.exit(f"[NCC] Provider 配置错误: {exc}")
         print(f"[NCC] 已禁用可选 VLM，继续离线校色: {exc}", file=sys.stderr)
         model, api_base, api_key = "", "", ""
@@ -258,6 +259,8 @@ def _run_cli(args):
         detector_mode=detector_mode,
         vlm_api_key=api_key,
         vlm_api_base=api_base,
+        # 显式启用 VLM 时，只有免密服务商能通过 _resolve_vlm 的空密钥校验。
+        vlm_allow_keyless=require_vlm and not api_key,
         vlm_model=model,
         vlm_reasoning_effort=reasoning_effort,
     )
