@@ -24,6 +24,8 @@ from .cache import (
 
 
 MAX_FEEDBACK_ITERATIONS = 10
+# VLM 约定返回 1–3 个点。仅限制预览查找表的分配，综合校色仍使用全部有效点。
+MAX_POINT_PREVIEWS = 3
 
 
 @dataclass
@@ -202,7 +204,7 @@ class Engine:
             output = np.clip(img_out, 0, 255).astype(np.uint8)
 
         point_luts = ()
-        if point_previews and len(mask_info.point_scales) > 1:
+        if point_previews and 1 < len(mask_info.point_scales) <= MAX_POINT_PREVIEWS:
             point_luts = self._point_luts(mask_info.point_scales, bounds, adjustments, bit_depth)
 
         return CorrectionResult(

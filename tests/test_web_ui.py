@@ -134,6 +134,39 @@ class WebPipelineTests(unittest.TestCase):
         np.testing.assert_array_equal(_compare(pairs, 1)[0], self.pixels)
         np.testing.assert_array_equal(load_image(self.source), self.pixels)
 
+    def test_three_valid_points_still_enable_previews_after_filtering(self):
+        regions = [{"center": [x, 0.5]} for x in (0.25, -1, 0.5, 0.75)]
+        with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}):
+            pairs, report = self.web(detector_mode="vlm_api", provider="ollama", warmth_style="none")
+        self.assertEqual(len(pairs), 1, report)
+        self.assertEqual(pairs[0].points, ((0.25, 0.5), (0.5, 0.5), (0.75, 0.5)))
+        self.assertEqual(len(pairs[0].point_luts), 3)
+
+    @unittest.skipUnless(find_spec("tifffile"), "需要 tifffile")
+    def test_excess_references_skip_lut_allocation_but_keep_combined_result(self):
+        import tifffile
+
+        self.source = self.root / "many.tif"
+        pixels = np.random.default_rng(8).integers(0, 65536, (100, 160, 3), dtype=np.uint16)
+        tifffile.imwrite(self.source, pixels, photometric="rgb")
+        options = _options({"detector_mode": "vlm_api", "provider": "ollama", "warmth_style": "none"})
+        config, _ = build_correction_config(ConfigManager(), options)
+        for count in (4, 128):
+            points = tuple((i / 160, 0.5) for i in range(1, count + 1))
+            response = {"regions": [{"center": list(point)} for point in points]}
+            with self.subTest(count=count), \
+                 patch("core.mask_analyzer._request_vlm_json", return_value=response), \
+                 patch.object(Engine, "_point_luts", return_value=()) as allocate:
+                expected = Engine(config).correct(pixels).image
+                pairs, report = correct_files([self.source], options, self.root)
+                self.assertEqual(len(pairs), 1, report)
+                self.assertEqual(allocate.call_count, 0)
+                self.assertIn("仅提供综合预览", report)
+                self.assertEqual(pairs[0].points, points)
+                self.assertFalse(pairs[0].point_luts)
+                np.testing.assert_array_equal(tifffile.imread(pairs[0].target), expected)
+                np.testing.assert_array_equal(_compare(pairs, 0, 1)[1], expected >> 8)
+
     def test_null_description_keeps_both_points_in_response_order(self):
         self.post.return_value.json.return_value = {
             "choices": [{"message": {"content": (

@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from core import ConfigManager, Engine
+from core.engine import MAX_POINT_PREVIEWS
 from core.image_io import (
     BATCH_LIMIT, IMAGE_EXTENSIONS, load_image_with_dtype, normalize_output_filename, read_rgb, save_image,
 )
@@ -115,6 +116,8 @@ def _report(result, config) -> str:
     ]
     if mask.neutral_points:
         lines.append(f"原图标出 {len(mask.neutral_points)} 个 VLM 中性灰采样点。")
+        if len(mask.neutral_points) > MAX_POINT_PREVIEWS:
+            lines.append(f"有效点超过 {MAX_POINT_PREVIEWS} 个，仅提供综合预览。全部有效点均已参与校色。")
     if (config.vlm_api_key or config.vlm_allow_keyless) and mask.method != "vlm_gray":
         lines.append("模型未能定位中性灰，色罩分析已回退到本地算法。")
     if config.warmth_style == "none":
