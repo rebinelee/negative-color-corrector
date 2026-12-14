@@ -4,6 +4,7 @@ from html import escape
 from inspect import signature
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from core import ConfigManager, PROVIDERS, get_warmth_presets
 from core.cast_detector import REASONING_EFFORT_CHOICES
@@ -180,6 +181,7 @@ def build_demo():
         )
         summary = gr.HTML()
         pairs = gr.State([])
+        point_targets = gr.State({})
 
         with gr.Row(elem_id="workspace"):
             with gr.Column(scale=3, min_width=320):
@@ -210,14 +212,17 @@ def build_demo():
                 def point_selector(results, index):
                     count = (len(results[index].point_luts)
                              if index is not None and 0 <= index < len(results) else 0)
+                    # 切图、重新校色都会复用图片索引和点号。每次刷新只接受本组选项的点击。
+                    labels = ["综合校色"] + [f"参考点 {i}" for i in range(1, count + 1)]
+                    choices = [(label, uuid4().hex) for label in labels]
+                    targets = {key: (index, i) for i, (_, key) in enumerate(choices)} if count > 1 else {}
                     return gr.Radio(
                         label="中性灰参考点",
-                        choices=[("综合校色", 0)] + [(f"参考点 {i}", i) for i in range(1, count + 1)],
-                        value=0, interactive=True, visible=count > 1,
+                        choices=choices, value=choices[0][1], interactive=True, visible=count > 1,
                         info="黄色标记为当前参考点。单点预览只改变通道补偿，下载和报告始终使用综合结果。",
-                    )
+                    ), targets
 
-                reference = point_selector([], None)
+                reference, _ = point_selector([], None)
                 with gr.Row(elem_id="compare"):
                     image_kwargs = ({"buttons": ["fullscreen"]} if "buttons" in signature(gr.Image).parameters
                                     else {"show_download_button": False, "show_share_button": False})
@@ -246,15 +251,15 @@ def build_demo():
                 except Exception as exc:
                     status = f"首张图片预览失败。{exc}"
             return ([], image, None, gr.Dropdown(choices=[], value=None, visible=False),
-                    point_selector([], None), gr.File(value=None, visible=False), status)
+                    *point_selector([], None), gr.File(value=None, visible=False), status)
 
         def select_image(results, index):
-            return (*_compare(results, index), point_selector(results, index))
+            return (*_compare(results, index), *point_selector(results, index))
 
-        def select_point(results, index, evt: gr.SelectData):
-            # 切图时选项可能已经变化。用点击时的编号，让预览函数按当前图片检查范围。
-            point = evt.index if isinstance(evt.index, int) else 0
-            return _compare(results, index, point)
+        def select_point(results, targets, evt: gr.SelectData):
+            if not isinstance(evt.value, str) or evt.value not in targets:
+                return gr.skip(), gr.skip()
+            return _compare(results, *targets[evt.value])
 
         def submit(data, progress=gr.Progress()):
             try:
@@ -275,21 +280,22 @@ def build_demo():
             return (
                 results, original, corrected,
                 gr.Dropdown(choices=choices, value=0 if choices else None, visible=len(choices) > 1),
-                point_selector(results, 0),
+                *point_selector(results, 0),
                 gr.File(value=outputs or None, visible=bool(outputs), interactive=False),
                 status, "", _config_summary(),
             )
 
-        results = [pairs, before, after, selected, reference, downloads, report]
+        results = [pairs, before, after, selected, reference, point_targets, downloads, report]
         demo.load(_config_summary, outputs=summary)
         source_type.input(uploader, inputs=source_type, outputs=files, queue=False)
-        files.change(show_files, inputs=files, outputs=results)
-        selected.input(select_image, inputs=[pairs, selected], outputs=[before, after, reference],
+        # 所有更新预览的操作按序执行，避免选点渲染期间被换成另一批结果。
+        files.change(show_files, inputs=files, outputs=results, concurrency_id="compare")
+        selected.input(select_image, inputs=[pairs, selected], outputs=[before, after, reference, point_targets],
                        concurrency_id="compare", trigger_mode="always_last")
-        reference.select(select_point, inputs=[pairs, selected], outputs=[before, after],
+        reference.select(select_point, inputs=[pairs, point_targets], outputs=[before, after],
                          concurrency_id="compare", trigger_mode="always_last")
         run.click(submit, inputs={files, filename, bundle, *controls.values()},
-                  outputs=[*results, controls["api_key"], summary])
+                  outputs=[*results, controls["api_key"], summary], concurrency_id="compare")
         for name in ("provider", "api_base", "default_base", "model"):
             controls[name].change(None, inputs=[], outputs=[controls["api_key"]],
                                   js="() => ['']", queue=False)

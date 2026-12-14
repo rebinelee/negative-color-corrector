@@ -18,7 +18,7 @@ from ui.processing import PreviewPair
 
 @unittest.skipUnless(find_spec("gradio"), "未安装可选的 Gradio 依赖")
 class GradioStartupTests(unittest.TestCase):
-    def test_queued_point_after_switching_images(self):
+    def test_queued_points_after_switching_images_or_batches(self):
         import gradio as gr
         from gradio.state_holder import SessionState
 
@@ -31,27 +31,65 @@ class GradioStartupTests(unittest.TestCase):
             lut = np.zeros((256, 3), dtype=np.uint8)
             demo = build_demo()
             state = SessionState(demo)
-            reference = next(c for c in demo.blocks.values()
-                             if getattr(c, "label", None) == "中性灰参考点")
-            handlers = {dep["targets"][0][0]: i for i, dep in enumerate(demo.config["dependencies"])
-                        if dep["targets"]}
-            event = handlers[reference._id]
-            inputs = demo.config["dependencies"][event]["inputs"]
-            pairs_id, selected_id = inputs[:2]
+            components = {getattr(c, "label", None): c for c in demo.blocks.values()}
+            reference = components["中性灰参考点"]
+            selected = components["切换对比图片"]
+            run = next(c for c in demo.blocks.values()
+                       if isinstance(c, gr.Button) and c.value == "开始校色")
+            deps = demo.config["dependencies"]
+            handlers = {dep["targets"][0][0]: i for i, dep in enumerate(deps) if dep["targets"]}
+            point_event = handlers[reference._id]
             points = ((0.25, 0.5), (0.5, 0.5), (0.75, 0.5))
-            state[pairs_id] = [
-                PreviewPair(path, path, points[:n], (lut,) * n, path) for n in (3, 2, 0)
-            ]
-            state[selected_id] = gr.Dropdown(choices=[0, 1, 2], value=0)
+            pairs = [PreviewPair(path, path, points[:n], (lut,) * n, path) for n in (3, 2, 0)]
+
+            async def submit(batch):
+                event = handlers[run._id]
+                with patch("ui.app.correct_files", return_value=(batch, "ok")):
+                    result = await demo.process_api(event, [None] * len(deps[event]["inputs"]), state=state)
+                return result["data"][1:3]
+
+            def click(index, point):
+                # 保留点击当时的完整请求，切图后不能用新图索引或新选项重建事件。
+                inputs = [index if i == selected._id else None for i in deps[point_event]["inputs"]]
+                value = state[reference._id].choices[point][1]
+                return inputs, gr.SelectData(reference, {"index": point, "value": value})
+
+            async def deliver(request):
+                inputs, event_data = request
+                result = await demo.process_api(point_event, inputs, state=state, event_data=event_data)
+                return result["data"]
 
             async def check():
-                for index in (0, 1, 2):
-                    result = await demo.process_api(handlers[selected_id], [None, index], state=state)
-                    combined = result["data"][1]["path"]
-                    # 上一张图的第三个点在两点图或无单点预览的图上应回退到综合结果。
-                    event_data = gr.SelectData(reference, {"index": 3, "value": 3})
-                    result = await demo.process_api(event, [None, index], state=state, event_data=event_data)
-                    self.assertEqual(result["data"][1]["path"] == combined, index != 0)
+                combined = await submit(pairs)
+                reset, first, third = click(0, 0), click(0, 1), click(0, 3)
+                single = await deliver(third)
+                for original, changed in zip(combined, single):
+                    self.assertNotEqual(original["path"], changed["path"])
+                self.assertEqual(await deliver(reset), combined)
+
+                for index in (1, 2):
+                    result = await demo.process_api(handlers[selected._id], [None, index], state=state)
+                    self.assertEqual(result["data"][2]["visible"], index == 1)
+                    for old in (first, third):
+                        with self.subTest(image=index, point=old[1].index):
+                            self.assertEqual(await deliver(old), [gr.skip(), gr.skip()])
+                    if index == 1:
+                        current = await deliver(click(1, 1))
+                        self.assertNotEqual(current[1]["path"], result["data"][1]["path"])
+                        self.assertEqual(await deliver(reset), [gr.skip(), gr.skip()])
+
+                # 新批次可以复用相同的图片、索引和参考点编号。
+                await submit(pairs[:1])
+                pending = click(0, 1)
+                combined = await submit(pairs[:1])
+                with self.subTest(batch="repeated"):
+                    self.assertEqual(await deliver(pending), [gr.skip(), gr.skip()])
+                current = click(0, 1)
+                self.assertNotEqual((await deliver(current))[1]["path"], combined[1]["path"])
+
+                uploader = next(c for c in demo.blocks.values() if isinstance(c, gr.File) and c.interactive)
+                await demo.process_api(handlers[uploader._id], [None], state=state)
+                self.assertEqual(await deliver(current), [gr.skip(), gr.skip()])
 
             asyncio.run(check())
 
