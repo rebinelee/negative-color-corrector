@@ -251,6 +251,11 @@ def build_demo():
         def select_image(results, index):
             return (*_compare(results, index), point_selector(results, index))
 
+        def select_point(results, index, evt: gr.SelectData):
+            # 切图时选项可能已经变化。用点击时的编号，让预览函数按当前图片检查范围。
+            point = evt.index if isinstance(evt.index, int) else 0
+            return _compare(results, index, point)
+
         def submit(data, progress=gr.Progress()):
             try:
                 options = _options({name: data[field] for name, field in controls.items()})
@@ -281,8 +286,8 @@ def build_demo():
         files.change(show_files, inputs=files, outputs=results)
         selected.input(select_image, inputs=[pairs, selected], outputs=[before, after, reference],
                        concurrency_id="compare", trigger_mode="always_last")
-        reference.input(_compare, inputs=[pairs, selected, reference], outputs=[before, after],
-                        concurrency_id="compare", trigger_mode="always_last")
+        reference.select(select_point, inputs=[pairs, selected], outputs=[before, after],
+                         concurrency_id="compare", trigger_mode="always_last")
         run.click(submit, inputs={files, filename, bundle, *controls.values()},
                   outputs=[*results, controls["api_key"], summary])
         for name in ("provider", "api_base", "default_base", "model"):
