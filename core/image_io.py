@@ -112,10 +112,16 @@ def read_rgb(path: str) -> np.ndarray:
     return pixels
 
 
+def load_image_with_dtype(path: str) -> tuple[np.ndarray, np.dtype]:
+    """同时返回引擎输入和原始 RGB 类型，区分 8 位转浮点与原生浮点。"""
+    pixels = read_rgb(path)
+    image = pixels.astype(np.float32) if pixels.dtype == np.uint8 else pixels
+    return image, pixels.dtype
+
+
 def load_image(path: str) -> np.ndarray:
     """8 位沿用 CLI 的 float32 输入，16 位保留 uint16 供引擎判断位深。"""
-    pixels = read_rgb(path)
-    return pixels.astype(np.float32) if pixels.dtype == np.uint8 else pixels
+    return load_image_with_dtype(path)[0]
 
 
 def save_image(path: str, pixels: np.ndarray) -> None:

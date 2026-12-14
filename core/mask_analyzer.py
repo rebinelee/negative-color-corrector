@@ -42,6 +42,8 @@ class MaskResult:
     scale_b: float
     confidence: float
     detail: str = ""
+    neutral_points: tuple[tuple[float, float], ...] = ()
+    point_scales: tuple[tuple[float, float, float], ...] = ()
 
 
 def analyze_mask(image: np.ndarray, vlm_config: Optional[dict] = None) -> MaskResult:
@@ -77,6 +79,12 @@ def analyze_mask(image: np.ndarray, vlm_config: Optional[dict] = None) -> MaskRe
     )
 
 
+def _reference_scales(ref_rgb):
+    r, g, b = ref_rgb
+    target = (r + g + b) / 3.0
+    return tuple(target / value if value > 0 else 1.0 for value in ref_rgb)
+
+
 def _compute_from_ref(
     image: np.ndarray,
     ref_rgb: np.ndarray,
@@ -89,10 +97,7 @@ def _compute_from_ref(
     在反相空间中把参考点三个通道归一化到同一亮度。
     """
     ref_r, ref_g, ref_b = ref_rgb
-    target = (ref_r + ref_g + ref_b) / 3.0
-    scale_r = target / ref_r if ref_r > 0 else 1.0
-    scale_g = target / ref_g if ref_g > 0 else 1.0
-    scale_b = target / ref_b if ref_b > 0 else 1.0
+    scale_r, scale_g, scale_b = _reference_scales(ref_rgb)
 
     return MaskResult(
         method=method,
@@ -247,10 +252,15 @@ Return 1-3 credible regions. Return {"regions": []} only when no credible
 
         mean_rgb = np.mean(samples, axis=0)
 
-        descs = [r.get("description", "") for r in valid_regions]
+        descs = [r["description"] for r in valid_regions if isinstance(r.get("description"), str)]
         detail = f"VLM中性灰: {', '.join(descs)} RGB=({mean_rgb[0]:.0f},{mean_rgb[1]:.0f},{mean_rgb[2]:.0f})"
         print(f"[MaskAnalyzer] {detail}")
-        return _compute_from_ref(image, mean_rgb, method="vlm_gray", confidence=0.8, detail=detail)
+        result = _compute_from_ref(image, mean_rgb, method="vlm_gray", confidence=0.8, detail=detail)
+        result.neutral_points = tuple(
+            (float(r["center"][0]), float(r["center"][1])) for r in valid_regions
+        )
+        result.point_scales = tuple(_reference_scales(sample) for sample in samples)
+        return result
 
     except Exception as e:
         print(f"[MaskAnalyzer] VLM 中性灰检测失败: {e}")

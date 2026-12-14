@@ -333,6 +333,37 @@ AI 模型判断以下维度：
 
 同样，无色偏模式下的校色结果更中性自然。建筑灰调还原准确，天空和树叶的颜色也更真实。
 
+### 中性灰多点预览
+
+在 Web UI 的「中性灰参考点」中切换编号，左侧底片会用黄色标出当前点，右侧显示对应的校色效果。每组第一行是综合结果。向下对比同一处白纸或灰墙，能看出参考点对画面色调的影响。
+
+以下预览由 Web UI 直接生成，输入为两张 16 位 TIFF 负片。选点模型为 `gemini-3.1-flash-lite`，思考强度为 `high`，色阶双侧各裁剪 `0.2%`，暖调关闭（`none`）。单点预览沿用综合结果的色阶，只替换通道补偿。下载文件始终使用综合结果。
+
+#### IMG181-2 · 室内便签
+
+对比画面中央的便签，参考点 2 的预览明显偏橙，参考点 1 和 3 的预览偏冷。
+
+| 选点 | 底片上的采样位置 | 校色预览 |
+| :---: | :---: | :---: |
+| **综合** | ![IMG181-2 三个采样点的位置](docs/reference-points/img181-2-combined-scan.webp) | ![IMG181-2 综合校色预览](docs/reference-points/img181-2-combined-color.webp) |
+| **参考点 1** | ![IMG181-2 高亮第 1 个采样点](docs/reference-points/img181-2-point-1-scan.webp) | ![IMG181-2 参考点 1 的校色预览](docs/reference-points/img181-2-point-1-color.webp) |
+| **参考点 2** | ![IMG181-2 高亮第 2 个采样点](docs/reference-points/img181-2-point-2-scan.webp) | ![IMG181-2 参考点 2 的校色预览](docs/reference-points/img181-2-point-2-color.webp) |
+| **参考点 3** | ![IMG181-2 高亮第 3 个采样点](docs/reference-points/img181-2-point-3-scan.webp) | ![IMG181-2 参考点 3 的校色预览](docs/reference-points/img181-2-point-3-color.webp) |
+
+<details>
+<summary><strong>IMG182-3 · 展开查看户外街景的四种预览</strong></summary>
+
+对比上方的建筑外墙和下方的路面。参考点 1 的预览偏暖，参考点 3 的预览偏蓝，参考点 2 最接近综合结果。
+
+| 选点 | 底片上的采样位置 | 校色预览 |
+| :---: | :---: | :---: |
+| **综合** | ![IMG182-3 三个采样点的位置](docs/reference-points/img182-3-combined-scan.webp) | ![IMG182-3 综合校色预览](docs/reference-points/img182-3-combined-color.webp) |
+| **参考点 1** | ![IMG182-3 高亮第 1 个采样点](docs/reference-points/img182-3-point-1-scan.webp) | ![IMG182-3 参考点 1 的校色预览](docs/reference-points/img182-3-point-1-color.webp) |
+| **参考点 2** | ![IMG182-3 高亮第 2 个采样点](docs/reference-points/img182-3-point-2-scan.webp) | ![IMG182-3 参考点 2 的校色预览](docs/reference-points/img182-3-point-2-color.webp) |
+| **参考点 3** | ![IMG182-3 高亮第 3 个采样点](docs/reference-points/img182-3-point-3-scan.webp) | ![IMG182-3 参考点 3 的校色预览](docs/reference-points/img182-3-point-3-color.webp) |
+
+</details>
+
 ---
 
 ## 快速开始
@@ -407,6 +438,10 @@ python -X utf8 -m unittest discover -s tests -p test_gradio_startup.py
 ```
 
 打开 [本机校色页面](http://127.0.0.1:7860)，选择图片或整个文件夹（含子目录），每批最多 40 张。点击「开始校色」后可切换图片对比原图和结果。「下载原位深结果」提供原分辨率文件。网页预览为 8 位，最长边 1600 像素。
+
+VLM 选中的中性灰参考点会标在原图预览上。8 位和 16 位无符号整数图片有 2–3 个有效点时，可在「中性灰参考点」中切换「综合校色」和各个编号。黄色标记对应当前选点。浮点 TIFF 或有效点超过 3 个的图片保留坐标标记和综合预览，不提供单点切换。全部有效点均参与综合校色。
+
+单点预览只替换通道补偿，沿用综合结果的色阶、暖调和偏色修正，无需再次请求模型。切换图片时恢复综合预览。下载、ZIP 和校色报告始终使用综合结果，导出图不含标记。[查看室内和户外的多点预览对比](#中性灰多点预览)。
 
 Web UI 和 CLI 每批都重新读取 `~/.negative-corrector/config.json5`，也可以用环境变量 `NCC_CONFIG_PATH` 指向其他配置文件。首次使用会生成默认文件。两端共用同一套配置解析、服务路由和校色引擎。
 

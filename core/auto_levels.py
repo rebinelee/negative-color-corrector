@@ -6,7 +6,6 @@
 """
 
 import numpy as np
-from typing import Tuple
 
 
 def auto_levels(
@@ -29,12 +28,17 @@ def auto_levels(
     Returns:
         色阶拉伸后的图像 (H, W, 3), float32
     """
-    result = image.copy().astype(np.float32)
-    h, w = result.shape[:2]
+    return apply_levels(image, level_bounds(image, percentile), max_val)
+
+
+def level_bounds(image: np.ndarray, percentile: float) -> tuple:
+    """计算每通道的黑白场，供综合校色和单点预览共用。"""
+    h, w = image.shape[:2]
     total_pixels = h * w
+    bounds = []
 
     for c in range(3):
-        channel = result[:, :, c]
+        channel = image[:, :, c].astype(np.float32, copy=False)
 
         # 计算百分位值
         sorted_vals = np.sort(channel.flatten())
@@ -48,8 +52,14 @@ def auto_levels(
         # 防止除零
         if hi - lo < 1:
             hi = lo + 1
+        bounds.append((lo, hi))
+    return tuple(bounds)
 
-        # 拉伸
+
+def apply_levels(image: np.ndarray, bounds: tuple, max_val: float) -> np.ndarray:
+    result = image.astype(np.float32)
+    for c, (lo, hi) in enumerate(bounds):
+        channel = result[:, :, c]
         stretched = (channel - lo) * max_val / (hi - lo)
         result[:, :, c] = np.clip(stretched, 0, max_val)
 

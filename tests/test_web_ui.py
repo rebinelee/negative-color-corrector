@@ -112,6 +112,179 @@ class WebPipelineTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), saved)
         self.post.assert_not_called()
 
+    def test_vlm_markers_follow_valid_regions_and_only_affect_source_preview(self):
+        regions = [{"center": [0.75, 0.25]}, {"center": [-1, 0]}, {"center": [0.25, 0.75]}]
+        with patch("core.mask_analyzer._request_vlm_json",
+                   side_effect=[{"regions": regions}, {"regions": []}]):
+            pairs, report = correct_files(
+                [self.source, self.source], _options({"film_type": "negative", "warmth_style": "none",
+                                                      "detector_mode": "vlm_api", "provider": "ollama"}),
+                self.root,
+            )
+        self.assertEqual(len(pairs), 2, report)
+        self.assertEqual(pairs[0].points, ((0.75, 0.25), (0.25, 0.75)))
+        self.assertEqual(len(pairs[0].point_luts), 2)
+        self.assertFalse(pairs[1].point_luts)
+        with patch("PIL.ImageDraw.ImageDraw.text") as text:
+            before, after = _compare(pairs, 0)
+            self.assertEqual([call.args[1] for call in text.call_args_list], ["1", "2"])
+        for x, y in [(47, 12), (16, 35)]:
+            self.assertEqual(before.getpixel((x + 3, y)), (56, 245, 255))
+        np.testing.assert_array_equal(after, load_image(pairs[0][1]))
+        np.testing.assert_array_equal(_compare(pairs, 1)[0], self.pixels)
+        np.testing.assert_array_equal(load_image(self.source), self.pixels)
+
+    def test_three_valid_points_still_enable_previews_after_filtering(self):
+        regions = [{"center": [x, 0.5]} for x in (0.25, -1, 0.5, 0.75)]
+        with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}):
+            pairs, report = self.web(detector_mode="vlm_api", provider="ollama", warmth_style="none")
+        self.assertEqual(len(pairs), 1, report)
+        self.assertEqual(pairs[0].points, ((0.25, 0.5), (0.5, 0.5), (0.75, 0.5)))
+        self.assertEqual(len(pairs[0].point_luts), 3)
+
+    @unittest.skipUnless(find_spec("tifffile"), "需要 tifffile")
+    def test_excess_references_skip_lut_allocation_but_keep_combined_result(self):
+        import tifffile
+
+        self.source = self.root / "many.tif"
+        pixels = np.random.default_rng(8).integers(0, 65536, (100, 160, 3), dtype=np.uint16)
+        tifffile.imwrite(self.source, pixels, photometric="rgb")
+        options = _options({"detector_mode": "vlm_api", "provider": "ollama", "warmth_style": "none"})
+        config, _ = build_correction_config(ConfigManager(), options)
+        for count in (4, 128):
+            points = tuple((i / 160, 0.5) for i in range(1, count + 1))
+            response = {"regions": [{"center": list(point)} for point in points]}
+            with self.subTest(count=count), \
+                 patch("core.mask_analyzer._request_vlm_json", return_value=response), \
+                 patch.object(Engine, "_point_luts", return_value=()) as allocate:
+                expected = Engine(config).correct(pixels).image
+                pairs, report = correct_files([self.source], options, self.root)
+                self.assertEqual(len(pairs), 1, report)
+                self.assertEqual(allocate.call_count, 0)
+                self.assertIn("仅提供综合预览", report)
+                self.assertEqual(pairs[0].points, points)
+                self.assertFalse(pairs[0].point_luts)
+                np.testing.assert_array_equal(tifffile.imread(pairs[0].target), expected)
+                np.testing.assert_array_equal(_compare(pairs, 0, 1)[1], expected >> 8)
+
+    def test_null_description_keeps_both_points_in_response_order(self):
+        self.post.return_value.json.return_value = {
+            "choices": [{"message": {"content": (
+                '{"regions":[{"center":[0.75,0.75],"description":null},'
+                '{"center":[0.25,0.25],"description":"gray card"}]}'
+            )}}],
+        }
+        pairs, report = self.web(detector_mode="vlm_api", provider="ollama", warmth_style="none")
+        self.assertEqual(len(pairs), 1, report)
+        self.assertIn("vlm_gray", report)
+        self.assertEqual(pairs[0].points, ((0.75, 0.75), (0.25, 0.25)))
+        self.assertEqual(len(pairs[0].point_luts), 2)
+        first, one = _compare(pairs, 0, 1)
+        second, two = _compare(pairs, 0, 2)
+        self.assertEqual(first.getpixel((50, 35)), (255, 207, 64))
+        self.assertEqual(second.getpixel((19, 12)), (255, 207, 64))
+        self.assertFalse(np.array_equal(one, two))
+        self.post.assert_called_once()
+
+    def test_matching_points_use_pre_encoding_pixels_for_jpeg_previews(self):
+        self.source = self.root / "scan.jpg"
+        pixels = np.random.default_rng(42).integers(0, 256, (160, 200, 3), dtype=np.uint8)
+        # 两处采样区均落在相同的纯色 JPEG 块内部，外围纹理会受二次编码影响。
+        pixels[16:64, 16:80] = pixels[96:144, 112:176] = (150, 100, 50)
+        Image.fromarray(pixels).save(self.source)
+        regions = [{"center": [0.25, 0.25]}, {"center": [0.75, 0.75]}]
+        with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}):
+            pairs, report = self.web(detector_mode="vlm_api", provider="ollama", warmth_style="none")
+        self.assertEqual(len(pairs), 1, report)
+        self.assertEqual(len(pairs[0].point_luts), 2)
+        combined = _compare(pairs, 0)[1]
+        for point in (1, 2):
+            np.testing.assert_array_equal(_compare(pairs, 0, point)[1], combined)
+        target = Path(pairs[0].target)
+        with Image.open(target) as exported:
+            self.assertEqual(exported.format, "JPEG")
+            self.assertFalse(np.array_equal(combined, exported))
+        with ZipFile(package_outputs([str(target)])) as archive:
+            self.assertEqual(archive.namelist(), [target.name])
+            self.assertEqual(archive.read(target.name), target.read_bytes())
+
+    def test_point_previews_change_only_the_selected_compensation(self):
+        # 两个采样区分别偏红和偏蓝。固定黑白场后，单点补偿应向相反方向变化。
+        self.pixels[6:19, 10:23] = (150, 100, 50)
+        self.pixels[29:42, 41:54] = (50, 100, 150)
+        Image.fromarray(self.pixels).save(self.source)
+        regions = [{"center": [0.25, 0.25]}, {"center": [0.75, 0.75]}]
+        with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}) as locate:
+            pairs, report = self.web(detector_mode="vlm_api", provider="ollama",
+                                     warmth_style="none", levels_percentile="0")
+            self.assertEqual(len(pairs), 1, report)
+            exported = Path(pairs[0].target).read_bytes()
+            original, combined = _compare(pairs, 0)
+            first, one = _compare(pairs, 0, 1)
+            second, two = _compare(pairs, 0, 2)
+            restored, actual = _compare(pairs, 0, 0)
+            locate.assert_called_once()
+        self.post.assert_not_called()
+        self.assertEqual(first.getpixel((19, 12)), (255, 207, 64))
+        self.assertEqual(second.getpixel((19, 12)), (56, 245, 255))
+        self.assertEqual(second.getpixel((50, 35)), (255, 207, 64))
+        self.assertEqual(one.getpixel((16, 12)), (100, 100, 100))
+        self.assertEqual(two.getpixel((47, 35)), (100, 100, 100))
+        self.assertFalse(np.array_equal(one, two))
+        np.testing.assert_array_equal(original, restored)
+        np.testing.assert_array_equal(combined, actual)
+        self.assertEqual(Path(pairs[0].target).read_bytes(), exported)
+
+    @unittest.skipUnless(find_spec("tifffile"), "需要 tifffile")
+    def test_float32_tiff_keeps_markers_and_ignores_stale_point_selections(self):
+        import tifffile
+
+        self.source = self.root / "float.tif"
+        pixels = np.random.default_rng(17).uniform(1000, 60000, self.pixels.shape).astype(np.float32)
+        tifffile.imwrite(self.source, pixels, photometric="rgb")
+        regions = [{"center": [0.25, 0.25]}, {"center": [0.75, 0.75]}]
+        with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}):
+            pairs, report = self.web(detector_mode="vlm_api", provider="ollama", warmth_style="none")
+        self.assertEqual(len(pairs), 1, report)
+        pair = pairs[0]
+        self.assertEqual(pair.points, ((0.25, 0.25), (0.75, 0.75)))
+        exported = tifffile.imread(pair.target)
+        self.assertEqual(exported.dtype, np.uint16)
+        before, combined = _compare(pairs, 0)
+        np.testing.assert_array_equal(combined, exported >> 8)
+        for pos in ((19, 12), (50, 35)):
+            self.assertEqual(before.getpixel(pos), (56, 245, 255))
+
+        # 切换图片时，前一张图片的选点值或旧会话中的查找表仍可能存在。
+        stale = pair._replace(point_luts=(np.zeros((65536, 3), dtype=np.uint8),) * 2)
+        for item in (pair, stale):
+            for point in (1, 2):
+                original, corrected = _compare([item], 0, point)
+                np.testing.assert_array_equal(original, before)
+                np.testing.assert_array_equal(corrected, combined)
+        self.assertFalse(pair.point_luts)
+        np.testing.assert_array_equal(tifffile.imread(self.source), pixels)
+
+    @unittest.skipUnless(find_spec("tifffile"), "需要 tifffile")
+    def test_matching_points_reproduce_16bit_export_with_warmth_and_feedback(self):
+        import tifffile
+        self.source = self.root / "negative.tif"
+        pixels = np.random.default_rng(5).integers(0, 65536, self.pixels.shape, dtype=np.uint16)
+        pixels[6:19, 10:23] = pixels[29:42, 41:54] = (31450, 20420, 24235)
+        tifffile.imwrite(self.source, pixels, photometric="rgb")
+        regions = [{"center": [0.25, 0.25]}, {"center": [0.75, 0.75]}]
+        with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}), \
+             patch("core.cast_detector.VLModelCastDetector.detect",
+                   return_value=CastResult("blue", 0.6, 1, 0.4)) as detect:
+            pairs, report = self.web(detector_mode="vlm_api", provider="ollama",
+                                     film_type="negative", warmth_enabled="on", warmth_style="natural")
+            self.assertEqual(len(pairs), 1, report)
+            self.assertEqual(len(pairs[0].point_luts), 2)
+            expected = _compare(pairs, 0)[1]
+            for point in (1, 2):
+                np.testing.assert_array_equal(_compare(pairs, 0, point)[1], expected)
+            detect.assert_called_once()
+
     def test_custom_config_keeps_port_model_and_only_target_key_in_both_requests(self):
         self.config.write_text("""{
             providers: { // 冒号、斜杠和注释不能破坏 JSON5 字符串
@@ -124,6 +297,12 @@ class WebPipelineTests(unittest.TestCase):
         pairs, report = self.web()
         self.assertEqual(len(pairs), 1, report)
         self.assertIn("vlm_gray", report)
+        self.assertEqual(pairs[0].points, ((0.5, 0.5),))
+        self.assertFalse(pairs[0].point_luts)
+        with patch("PIL.ImageDraw.ImageDraw.text") as text:
+            before, _ = _compare(pairs, 0)
+            text.assert_not_called()
+        self.assertFalse(np.array_equal(before, self.pixels))
         self.assertIn("localhost:8000", report)
         self.assertEqual(self.post.call_count, 2)
         for call in self.post.call_args_list:
@@ -214,7 +393,7 @@ class WebPipelineTests(unittest.TestCase):
         self.assertIn("完成 2/3", report)
         self.assertIn("broken.png", report)
         self.assertNotEqual(pairs[0][1], pairs[1][1])
-        targets = [target for _, target in pairs]
+        targets = [pair.target for pair in pairs]
         with ZipFile(package_outputs(targets)) as archive:
             self.assertEqual(archive.namelist(), ["scan.png", "scan_2.png"])
             for path in targets:

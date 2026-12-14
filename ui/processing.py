@@ -2,26 +2,94 @@
 
 from pathlib import Path
 from tempfile import mkdtemp
+from typing import NamedTuple
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 from core import ConfigManager, Engine
+from core.engine import MAX_POINT_PREVIEWS
 from core.image_io import (
-    BATCH_LIMIT, IMAGE_EXTENSIONS, load_image, normalize_output_filename, read_rgb, save_image,
+    BATCH_LIMIT, IMAGE_EXTENSIONS, load_image_with_dtype, normalize_output_filename, read_rgb, save_image,
 )
 from core.pipeline import PipelineOptions, build_correction_config
 
 
-def preview(path: str) -> Image.Image:
-    pixels = read_rgb(path)
+POINT_PREVIEW_DTYPES = (np.uint8, np.uint16)
+
+
+class PreviewPair(NamedTuple):
+    source: str
+    target: str
+    points: tuple[tuple[float, float], ...]
+    point_luts: tuple[np.ndarray, ...]
+    combined_preview: str
+
+
+def _thumbnail(pixels: np.ndarray) -> Image.Image:
     if pixels.dtype == np.uint16:
         pixels = np.right_shift(pixels, 8, out=np.empty(pixels.shape, dtype=np.uint8))
     image = Image.fromarray(pixels.astype(np.uint8, copy=False))
     image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
     return image
+
+
+def preview(path: str) -> Image.Image:
+    return _thumbnail(read_rgb(path))
+
+
+def compare_previews(pair: PreviewPair, point: int = 0):
+    """0 显示综合校色预览，1 起按原图标号切换参考点。"""
+    pixels = read_rgb(pair.source)
+    before = _thumbnail(pixels)
+    if pixels.dtype in POINT_PREVIEW_DTYPES and point and 1 <= point <= len(pair.point_luts):
+        lut = pair.point_luts[point - 1]
+        mapped = np.empty(pixels.shape, dtype=np.uint8)
+        for c in range(3):
+            mapped[:, :, c] = lut[pixels[:, :, c], c]
+        after = _thumbnail(mapped)
+    else:
+        point = 0
+        del pixels
+        after = preview(pair.combined_preview)
+    if pair.points:
+        _mark_neutral_points(before, pair.points, point)
+    return before, after
+
+
+def _mark_neutral_points(image, points, selected=0):
+    """按 VLM 返回顺序标注，编号放在采样中心旁边。"""
+    draw = ImageDraw.Draw(image)
+    w, h = image.size
+    centers = [(round(x * (w - 1)), round(y * (h - 1))) for x, y in points]
+    radius = max(6, round(max(w, h) / 48))
+    stroke = max(1, radius // 8)
+    colors = ["#ffcf40" if i == selected else "#38f5ff" for i in range(1, len(centers) + 1)]
+    if len(centers) > 1:
+        font = ImageFont.load_default(size=round(radius * 1.4))
+        labels = []
+        for number, (x, y) in enumerate(centers, 1):
+            candidates = [
+                (min(w - radius - 1, max(radius, x + dx * radius)),
+                 min(h - radius - 1, max(radius, y + dy * radius)))
+                for dx, dy in ((2, -2), (-2, -2), (2, 2), (-2, 2))
+            ]
+            def clearance(pos):
+                return min((pos[0] - a)**2 + (pos[1] - b)**2 for a, b in centers + labels)
+
+            a, b = max(candidates, key=clearance)
+            labels.append((a, b))
+            color = colors[number - 1]
+            draw.line((x, y, a, b), fill=color, width=stroke)
+            draw.ellipse((a-radius, b-radius, a+radius, b+radius),
+                         fill=color if number == selected else "black", outline=color, width=stroke)
+            draw.text((a, b), str(number), font=font, anchor="mm",
+                      fill="black" if number == selected else "white")
+    for (x, y), marker in zip(centers, colors):
+        for r, color in ((radius // 2 + stroke, "black"), (radius // 2, marker)):
+            draw.ellipse((x-r, y-r, x+r, y+r), outline=color, width=stroke)
 
 
 def package_outputs(outputs: list[str]) -> str:
@@ -46,6 +114,10 @@ def _report(result, config) -> str:
         f"{result.bit_depth} 位 · 色罩 {mask.method} · 暖调 {warmth}",
         f"通道补偿  R × {mask.scale_r:.3f}   G × {mask.scale_g:.3f}   B × {mask.scale_b:.3f}",
     ]
+    if mask.neutral_points:
+        lines.append(f"原图标出 {len(mask.neutral_points)} 个 VLM 中性灰采样点。")
+        if len(mask.neutral_points) > MAX_POINT_PREVIEWS:
+            lines.append(f"有效点超过 {MAX_POINT_PREVIEWS} 个，仅提供综合预览。全部有效点均已参与校色。")
     if (config.vlm_api_key or config.vlm_allow_keyless) and mask.method != "vlm_gray":
         lines.append("模型未能定位中性灰，色罩分析已回退到本地算法。")
     if config.warmth_style == "none":
@@ -62,7 +134,7 @@ def _report(result, config) -> str:
 
 
 def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progress=None):
-    """返回原图与导出文件路径对及报告。只在本次批次的独立目录内写文件。"""
+    """返回每张图的原路径、导出路径、中性灰坐标及批次报告。"""
     if not paths:
         return [], "请先上传图片。"
     if len(paths) > BATCH_LIMIT:
@@ -100,10 +172,19 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
             while target.exists():
                 target = output_dir / f"{source.stem}_{suffix}{source.suffix}"
                 suffix += 1
-            result = Engine(config).correct(load_image(path))
+            image, source_dtype = load_image_with_dtype(path)
+            result = Engine(config).correct(image, point_previews=source_dtype in POINT_PREVIEW_DTYPES)
+            del image
+            combined_preview = target
+            if result.point_luts:
+                # 单点和综合预览均从编码前像素缩图，避免 JPEG 等有损压缩干扰对比。
+                combined_preview = output_dir / "previews" / f"{index}.png"
+                combined_preview.parent.mkdir(exist_ok=True)
+                _thumbnail(result.image).save(combined_preview)
             save_image(target, result.image)
             reports.append(f"\n{index}. {target.name}\n{_report(result, config)}")
-            pairs.append((str(source), str(target)))
+            pairs.append(PreviewPair(str(source), str(target), result.mask_info.neutral_points,
+                                     result.point_luts, str(combined_preview)))
             del result  # 下一张大幅扫描校色前释放本张全分辨率结果
         except Exception as exc:
             reports.append(f"\n{index}. {source.name} · 校色失败\n{exc}")
