@@ -252,7 +252,7 @@ Return 1-3 credible regions. Return {"regions": []} only when no credible
 
         mean_rgb = np.mean(samples, axis=0)
 
-        descs = [r.get("description", "") for r in valid_regions]
+        descs = [r["description"] for r in valid_regions if isinstance(r.get("description"), str)]
         detail = f"VLM中性灰: {', '.join(descs)} RGB=({mean_rgb[0]:.0f},{mean_rgb[1]:.0f},{mean_rgb[2]:.0f})"
         print(f"[MaskAnalyzer] {detail}")
         result = _compute_from_ref(image, mean_rgb, method="vlm_gray", confidence=0.8, detail=detail)

@@ -21,6 +21,7 @@ class PreviewPair(NamedTuple):
     target: str
     points: tuple[tuple[float, float], ...]
     point_luts: tuple[np.ndarray, ...]
+    combined_preview: str
 
 
 def _thumbnail(pixels: np.ndarray) -> Image.Image:
@@ -36,7 +37,7 @@ def preview(path: str) -> Image.Image:
 
 
 def compare_previews(pair: PreviewPair, point: int = 0):
-    """0 显示实际导出结果，1 起按原图标号切换参考点。"""
+    """0 显示综合校色预览，1 起按原图标号切换参考点。"""
     pixels = read_rgb(pair.source)
     before = _thumbnail(pixels)
     if point and 1 <= point <= len(pair.point_luts):
@@ -48,7 +49,7 @@ def compare_previews(pair: PreviewPair, point: int = 0):
     else:
         point = 0
         del pixels
-        after = preview(pair.target)
+        after = preview(pair.combined_preview)
     if pair.points:
         _mark_neutral_points(before, pair.points, point)
     return before, after
@@ -166,10 +167,16 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
                 target = output_dir / f"{source.stem}_{suffix}{source.suffix}"
                 suffix += 1
             result = Engine(config).correct(load_image(path), point_previews=True)
+            combined_preview = target
+            if result.point_luts:
+                # 单点和综合预览均从编码前像素缩图，避免 JPEG 等有损压缩干扰对比。
+                combined_preview = output_dir / "previews" / f"{index}.png"
+                combined_preview.parent.mkdir(exist_ok=True)
+                _thumbnail(result.image).save(combined_preview)
             save_image(target, result.image)
             reports.append(f"\n{index}. {target.name}\n{_report(result, config)}")
             pairs.append(PreviewPair(str(source), str(target), result.mask_info.neutral_points,
-                                     result.point_luts))
+                                     result.point_luts, str(combined_preview)))
             del result  # 下一张大幅扫描校色前释放本张全分辨率结果
         except Exception as exc:
             reports.append(f"\n{index}. {source.name} · 校色失败\n{exc}")

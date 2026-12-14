@@ -134,6 +134,47 @@ class WebPipelineTests(unittest.TestCase):
         np.testing.assert_array_equal(_compare(pairs, 1)[0], self.pixels)
         np.testing.assert_array_equal(load_image(self.source), self.pixels)
 
+    def test_null_description_keeps_both_points_in_response_order(self):
+        self.post.return_value.json.return_value = {
+            "choices": [{"message": {"content": (
+                '{"regions":[{"center":[0.75,0.75],"description":null},'
+                '{"center":[0.25,0.25],"description":"gray card"}]}'
+            )}}],
+        }
+        pairs, report = self.web(detector_mode="vlm_api", provider="ollama", warmth_style="none")
+        self.assertEqual(len(pairs), 1, report)
+        self.assertIn("vlm_gray", report)
+        self.assertEqual(pairs[0].points, ((0.75, 0.75), (0.25, 0.25)))
+        self.assertEqual(len(pairs[0].point_luts), 2)
+        first, one = _compare(pairs, 0, 1)
+        second, two = _compare(pairs, 0, 2)
+        self.assertEqual(first.getpixel((50, 35)), (255, 207, 64))
+        self.assertEqual(second.getpixel((19, 12)), (255, 207, 64))
+        self.assertFalse(np.array_equal(one, two))
+        self.post.assert_called_once()
+
+    def test_matching_points_use_pre_encoding_pixels_for_jpeg_previews(self):
+        self.source = self.root / "scan.jpg"
+        pixels = np.random.default_rng(42).integers(0, 256, (160, 200, 3), dtype=np.uint8)
+        # 两处采样区均落在相同的纯色 JPEG 块内部，外围纹理会受二次编码影响。
+        pixels[16:64, 16:80] = pixels[96:144, 112:176] = (150, 100, 50)
+        Image.fromarray(pixels).save(self.source)
+        regions = [{"center": [0.25, 0.25]}, {"center": [0.75, 0.75]}]
+        with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}):
+            pairs, report = self.web(detector_mode="vlm_api", provider="ollama", warmth_style="none")
+        self.assertEqual(len(pairs), 1, report)
+        self.assertEqual(len(pairs[0].point_luts), 2)
+        combined = _compare(pairs, 0)[1]
+        for point in (1, 2):
+            np.testing.assert_array_equal(_compare(pairs, 0, point)[1], combined)
+        target = Path(pairs[0].target)
+        with Image.open(target) as exported:
+            self.assertEqual(exported.format, "JPEG")
+            self.assertFalse(np.array_equal(combined, exported))
+        with ZipFile(package_outputs([str(target)])) as archive:
+            self.assertEqual(archive.namelist(), [target.name])
+            self.assertEqual(archive.read(target.name), target.read_bytes())
+
     def test_point_previews_change_only_the_selected_compensation(self):
         # 两个采样区分别偏红和偏蓝。固定黑白场后，单点补偿应向相反方向变化。
         self.pixels[6:19, 10:23] = (150, 100, 50)
