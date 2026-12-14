@@ -10,7 +10,7 @@ from core.cast_detector import REASONING_EFFORT_CHOICES
 from core.engine import MAX_FEEDBACK_ITERATIONS
 from core.image_io import BATCH_LIMIT, IMAGE_EXTENSIONS
 from core.pipeline import PipelineOptions, build_correction_config
-from ui.processing import correct_files, package_outputs, preview
+from ui.processing import compare_previews, correct_files, package_outputs, preview
 
 
 INHERIT = "__config__"
@@ -108,11 +108,10 @@ def _images(paths):
     return [path for path in paths or [] if Path(path).suffix.lower() in IMAGE_EXTENSIONS]
 
 
-def _compare(pairs, index):
+def _compare(pairs, index, point=0):
     if index is None or not 0 <= index < len(pairs):
         return None, None
-    source, target = pairs[index]
-    return preview(source), preview(target)
+    return compare_previews(pairs[index], point)
 
 
 def _controls(gr):
@@ -207,6 +206,18 @@ def build_demo():
             with gr.Column(scale=7, min_width=310):
                 selected = gr.Dropdown(label="切换对比图片", choices=[], visible=False,
                                        interactive=True, filterable=False)
+
+                def point_selector(results, index):
+                    count = (len(results[index].point_luts)
+                             if index is not None and 0 <= index < len(results) else 0)
+                    return gr.Radio(
+                        label="中性灰参考点",
+                        choices=[("综合校色", 0)] + [(f"参考点 {i}", i) for i in range(1, count + 1)],
+                        value=0, interactive=True, visible=count > 1,
+                        info="黄色标记为当前参考点。单点预览只改变通道补偿，下载和报告始终使用综合结果。",
+                    )
+
+                reference = point_selector([], None)
                 with gr.Row(elem_id="compare"):
                     image_kwargs = ({"buttons": ["fullscreen"]} if "buttons" in signature(gr.Image).parameters
                                     else {"show_download_button": False, "show_share_button": False})
@@ -235,7 +246,10 @@ def build_demo():
                 except Exception as exc:
                     status = f"首张图片预览失败。{exc}"
             return ([], image, None, gr.Dropdown(choices=[], value=None, visible=False),
-                    gr.File(value=None, visible=False), status)
+                    point_selector([], None), gr.File(value=None, visible=False), status)
+
+        def select_image(results, index):
+            return (*_compare(results, index), point_selector(results, index))
 
         def submit(data, progress=gr.Progress()):
             try:
@@ -245,9 +259,9 @@ def build_demo():
                 )
             except (OSError, ValueError) as exc:
                 results, status = [], f"无法开始校色。{exc}"
-            outputs = [target for _, target in results]
+            outputs = [pair.target for pair in results]
             choices = [(Path(path).name, i) for i, path in enumerate(outputs)]
-            original, corrected = _compare(results, 0) if results else (gr.skip(), None)
+            original, corrected = _compare(results, 0) if results else (show_files(data[files])[1], None)
             if data[bundle] and len(outputs) > 1:
                 try:
                     outputs.insert(0, package_outputs(outputs))
@@ -256,15 +270,19 @@ def build_demo():
             return (
                 results, original, corrected,
                 gr.Dropdown(choices=choices, value=0 if choices else None, visible=len(choices) > 1),
+                point_selector(results, 0),
                 gr.File(value=outputs or None, visible=bool(outputs), interactive=False),
                 status, "", _config_summary(),
             )
 
-        results = [pairs, before, after, selected, downloads, report]
+        results = [pairs, before, after, selected, reference, downloads, report]
         demo.load(_config_summary, outputs=summary)
         source_type.input(uploader, inputs=source_type, outputs=files, queue=False)
         files.change(show_files, inputs=files, outputs=results)
-        selected.input(_compare, inputs=[pairs, selected], outputs=[before, after])
+        selected.input(select_image, inputs=[pairs, selected], outputs=[before, after, reference],
+                       concurrency_id="compare", trigger_mode="always_last")
+        reference.input(_compare, inputs=[pairs, selected, reference], outputs=[before, after],
+                        concurrency_id="compare", trigger_mode="always_last")
         run.click(submit, inputs={files, filename, bundle, *controls.values()},
                   outputs=[*results, controls["api_key"], summary])
         for name in ("provider", "api_base", "default_base", "model"):
