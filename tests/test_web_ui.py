@@ -203,6 +203,36 @@ class WebPipelineTests(unittest.TestCase):
         self.assertEqual(Path(pairs[0].target).read_bytes(), exported)
 
     @unittest.skipUnless(find_spec("tifffile"), "需要 tifffile")
+    def test_float32_tiff_keeps_markers_and_ignores_stale_point_selections(self):
+        import tifffile
+
+        self.source = self.root / "float.tif"
+        pixels = np.random.default_rng(17).uniform(1000, 60000, self.pixels.shape).astype(np.float32)
+        tifffile.imwrite(self.source, pixels, photometric="rgb")
+        regions = [{"center": [0.25, 0.25]}, {"center": [0.75, 0.75]}]
+        with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}):
+            pairs, report = self.web(detector_mode="vlm_api", provider="ollama", warmth_style="none")
+        self.assertEqual(len(pairs), 1, report)
+        pair = pairs[0]
+        self.assertEqual(pair.points, ((0.25, 0.25), (0.75, 0.75)))
+        exported = tifffile.imread(pair.target)
+        self.assertEqual(exported.dtype, np.uint16)
+        before, combined = _compare(pairs, 0)
+        np.testing.assert_array_equal(combined, exported >> 8)
+        for pos in ((19, 12), (50, 35)):
+            self.assertEqual(before.getpixel(pos), (56, 245, 255))
+
+        # 切换图片时，前一张图片的选点值或旧会话中的查找表仍可能存在。
+        stale = pair._replace(point_luts=(np.zeros((65536, 3), dtype=np.uint8),) * 2)
+        for item in (pair, stale):
+            for point in (1, 2):
+                original, corrected = _compare([item], 0, point)
+                np.testing.assert_array_equal(original, before)
+                np.testing.assert_array_equal(corrected, combined)
+        self.assertFalse(pair.point_luts)
+        np.testing.assert_array_equal(tifffile.imread(self.source), pixels)
+
+    @unittest.skipUnless(find_spec("tifffile"), "需要 tifffile")
     def test_matching_points_reproduce_16bit_export_with_warmth_and_feedback(self):
         import tifffile
         self.source = self.root / "negative.tif"
@@ -216,6 +246,7 @@ class WebPipelineTests(unittest.TestCase):
             pairs, report = self.web(detector_mode="vlm_api", provider="ollama",
                                      film_type="negative", warmth_enabled="on", warmth_style="natural")
             self.assertEqual(len(pairs), 1, report)
+            self.assertEqual(len(pairs[0].point_luts), 2)
             expected = _compare(pairs, 0)[1]
             for point in (1, 2):
                 np.testing.assert_array_equal(_compare(pairs, 0, point)[1], expected)

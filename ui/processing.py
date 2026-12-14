@@ -11,9 +11,12 @@ from PIL import Image, ImageDraw, ImageFont
 
 from core import ConfigManager, Engine
 from core.image_io import (
-    BATCH_LIMIT, IMAGE_EXTENSIONS, load_image, normalize_output_filename, read_rgb, save_image,
+    BATCH_LIMIT, IMAGE_EXTENSIONS, load_image_with_dtype, normalize_output_filename, read_rgb, save_image,
 )
 from core.pipeline import PipelineOptions, build_correction_config
+
+
+POINT_PREVIEW_DTYPES = (np.uint8, np.uint16)
 
 
 class PreviewPair(NamedTuple):
@@ -40,7 +43,7 @@ def compare_previews(pair: PreviewPair, point: int = 0):
     """0 显示综合校色预览，1 起按原图标号切换参考点。"""
     pixels = read_rgb(pair.source)
     before = _thumbnail(pixels)
-    if point and 1 <= point <= len(pair.point_luts):
+    if pixels.dtype in POINT_PREVIEW_DTYPES and point and 1 <= point <= len(pair.point_luts):
         lut = pair.point_luts[point - 1]
         mapped = np.empty(pixels.shape, dtype=np.uint8)
         for c in range(3):
@@ -166,7 +169,9 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
             while target.exists():
                 target = output_dir / f"{source.stem}_{suffix}{source.suffix}"
                 suffix += 1
-            result = Engine(config).correct(load_image(path), point_previews=True)
+            image, source_dtype = load_image_with_dtype(path)
+            result = Engine(config).correct(image, point_previews=source_dtype in POINT_PREVIEW_DTYPES)
+            del image
             combined_preview = target
             if result.point_luts:
                 # 单点和综合预览均从编码前像素缩图，避免 JPEG 等有损压缩干扰对比。
