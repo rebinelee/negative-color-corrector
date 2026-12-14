@@ -12,12 +12,37 @@ from urllib.request import ProxyHandler, build_opener
 import numpy as np
 from PIL import Image
 
+from core.pipeline import PipelineOptions
 from ui.app import build_demo
-from ui.processing import PreviewPair
+from ui.processing import PreviewPair, correct_files
 
 
 @unittest.skipUnless(find_spec("gradio"), "未安装可选的 Gradio 依赖")
 class GradioStartupTests(unittest.TestCase):
+    def test_batch_reports_progress_without_a_tracked_iterable(self):
+        import gradio as gr
+
+        updates = []
+
+        class RecordingProgress(gr.Progress):
+            def __call__(self, progress, desc=None):
+                updates.append((progress, desc))
+                return super().__call__(progress, desc=desc)
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "NCC_CONFIG_PATH": str(Path(folder) / "config.json5"),
+        }):
+            paths = [Path(folder) / name for name in ("a.png", "b.png")]
+            for path in paths:
+                Image.new("RGB", (64, 48), "gray").save(path)
+            options = PipelineOptions(provider="ollama", detector_mode="heuristic", warmth_style="none")
+            pairs, report = correct_files(paths, options, folder, progress=RecordingProgress())
+            self.assertEqual(len(pairs), 2, report)
+            self.assertEqual(updates, [
+                ((0, 2), "正在校色 1/2 · a.png"),
+                ((1, 2), "正在校色 2/2 · b.png"),
+            ])
+
     def test_queued_points_after_switching_images_or_batches(self):
         import gradio as gr
         from gradio.state_holder import SessionState

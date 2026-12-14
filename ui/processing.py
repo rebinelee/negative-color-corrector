@@ -162,7 +162,8 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
     output_dir = Path(mkdtemp(prefix="ncc-", dir=cache_dir))
     for index, path in enumerate(paths, 1):
         source = Path(path)
-        if progress:
+        # gr.Progress 的真假判断会调用 __len__，未跟踪迭代器时可能报错或返回 0。
+        if progress is not None:
             progress((index - 1, len(paths)), desc=f"正在校色 {index}/{len(paths)} · {source.name}")
         try:
             if source.suffix.lower() not in IMAGE_EXTENSIONS:
