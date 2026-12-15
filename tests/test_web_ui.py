@@ -14,12 +14,12 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from core import CastResult, ConfigManager, Engine
-from core.image_io import BATCH_LIMIT, load_image
+from core.image_io import BATCH_LIMIT, load_image, read_rgb
 from core.model_provider import PROVIDERS
 from core.pipeline import PipelineOptions, build_correction_config
 from main import main
 from ui.app import INHERIT, _compare, _config_summary, _options
-from ui.processing import Upload, correct_files, package_outputs, preview
+from ui.processing import PointPreviews, Upload, correct_files, package_outputs, preview
 
 
 class WebPipelineTests(unittest.TestCase):
@@ -185,6 +185,52 @@ class WebPipelineTests(unittest.TestCase):
         self.assertEqual(second.getpixel((19, 12)), (255, 207, 64))
         self.assertFalse(np.array_equal(one, two))
         self.post.assert_called_once()
+
+    def test_point_files_are_lazy_lossless_and_scoped_to_each_result(self):
+        regions = [{"center": [0.25, 0.25]}, {"center": [0.75, 0.75]}]
+        with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}), \
+             patch("ui.processing._point_thumbnail", side_effect=AssertionError("提前生成单点预览")):
+            pairs, report = correct_files([self.source, self.source],
+                                          PipelineOptions(detector_mode="vlm_api", provider="ollama",
+                                                          warmth_style="none"), self.root)
+            self.assertEqual(len(pairs), 2, report)
+            views = PointPreviews(pairs[0])
+            combined = views.render()
+        first = views.render(1)
+        second = views.render(2)
+        for point, paths in enumerate((combined, first, second)):
+            for path, expected in zip(paths, _compare(pairs, 0, point)):
+                with Image.open(path) as saved:
+                    np.testing.assert_array_equal(saved, expected)
+        with patch("ui.processing.read_rgb", side_effect=AssertionError("重复读取原图")), \
+             patch("PIL.Image.Image.save", side_effect=AssertionError("重复编码")):
+            self.assertEqual(views.render(), combined)
+            self.assertEqual(views.render(1), first)
+            self.assertEqual(PointPreviews(pairs[0]).render(2), second)
+        other = PointPreviews(pairs[1])
+        other.render()
+        # 切回已有综合预览的图片，再打开一个尚未查看的点，只读一次原图。
+        revisited = PointPreviews(pairs[1])
+        with patch("ui.processing.read_rgb", wraps=read_rgb) as read:
+            self.assertEqual(revisited.render(), other.render())
+            self.assertTrue(set(first).isdisjoint(revisited.render(1)))
+            read.assert_called_once_with(pairs[1].source)
+        Path(first[1]).unlink()
+        self.assertEqual(views.render(1), first)
+        self.assertTrue(Path(first[1]).is_file())
+
+    def test_parallel_point_thumbnail_matches_full_rgb_lookup_before_resizing(self):
+        from ui.processing import _point_thumbnail
+
+        rng = np.random.default_rng(19)
+        for dtype in (np.uint8, np.uint16):
+            levels = np.iinfo(dtype).max + 1
+            pixels = rng.integers(0, levels, (407, 3351, 3), dtype=dtype)[:, ::-1]
+            lut = rng.integers(0, 256, (levels, 3), dtype=np.uint8)
+            mapped = np.stack([lut[pixels[:, :, c], c] for c in range(3)], axis=2)
+            expected = Image.fromarray(mapped)
+            expected.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+            np.testing.assert_array_equal(_point_thumbnail(pixels, lut), expected)
 
     def test_matching_points_use_pre_encoding_pixels_for_jpeg_previews(self):
         self.source = self.root / "scan.jpg"

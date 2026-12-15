@@ -108,7 +108,11 @@ class GradioStartupTests(unittest.TestCase):
             handlers = {dep["targets"][0][0]: i for i, dep in enumerate(deps) if dep["targets"]}
             point_event = handlers[reference._id]
             points = ((0.25, 0.5), (0.5, 0.5), (0.75, 0.5))
-            pairs = [PreviewPair(path, path, points[:n], (lut,) * n, path) for n in (3, 2, 0)]
+            pairs = []
+            for n in (3, 2, 0):
+                combined = Path(folder) / f"{n}.png"
+                combined.write_bytes(Path(path).read_bytes())
+                pairs.append(PreviewPair(path, path, points[:n], (lut,) * n, str(combined)))
 
             async def submit(batch):
                 event = handlers[run._id]
@@ -133,7 +137,9 @@ class GradioStartupTests(unittest.TestCase):
                 single = await deliver(third)
                 for original, changed in zip(combined, single):
                     self.assertNotEqual(original["path"], changed["path"])
-                self.assertEqual(await deliver(reset), combined)
+                with patch("ui.processing.read_rgb", side_effect=AssertionError("重复读取原图")):
+                    self.assertEqual(await deliver(reset), combined)
+                    self.assertEqual(await deliver(third), single)
 
                 for index in (1, 2):
                     result = await demo.process_api(handlers[selected._id], [None, index], state=state)

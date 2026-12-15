@@ -1,5 +1,6 @@
 """Web 端批处理。原始像素只经共用读写模块与 Engine，缩略图仅用于显示。"""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import mkdtemp
@@ -70,23 +71,72 @@ def preview(path: str | Upload) -> Image.Image:
     return _thumbnail(read_rgb(_ready_path(path)))
 
 
+def _point_thumbnail(pixels, lut):
+    # 先查表再缩图，保留 16 位索引和高光裁剪。三个通道互不依赖。
+    def channel(c):
+        return _thumbnail(lut[pixels[:, :, c], c])
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        return Image.merge("RGB", list(pool.map(channel, range(3))))
+
+
 def compare_previews(pair: PreviewPair, point: int = 0):
     """0 显示综合校色预览，1 起按原图标号切换参考点。"""
-    pixels = read_rgb(pair.source)
-    before = _thumbnail(pixels)
-    if pixels.dtype in POINT_PREVIEW_DTYPES and point and 1 <= point <= len(pair.point_luts):
-        lut = pair.point_luts[point - 1]
-        mapped = np.empty(pixels.shape, dtype=np.uint8)
-        for c in range(3):
-            mapped[:, :, c] = lut[pixels[:, :, c], c]
-        after = _thumbnail(mapped)
-    else:
-        point = 0
-        del pixels
-        after = preview(pair.combined_preview)
-    if pair.points:
-        _mark_neutral_points(before, pair.points, point)
-    return before, after
+    before, after = PointPreviews(pair).images(point)
+    return before, after if after is not None else preview(pair.combined_preview)
+
+
+def _save_preview(image, path):
+    # 写入中断时不让下一次点击命中半张图。
+    temp = path.with_suffix(".tmp")
+    try:
+        image.save(temp, format="PNG", compress_level=1)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+class PointPreviews:
+    """仅为当前选中的图片保留一张未标记缩图，已展示过的 PNG 由 Gradio 管理。"""
+
+    def __init__(self, pair: PreviewPair):
+        self.pair = pair
+        self.original = None
+
+    def images(self, point):
+        """生成标记图和单点结果。综合结果已存在，交由调用方直接复用。"""
+        pixels = read_rgb(self.pair.source)
+        if self.original is None:
+            self.original = _thumbnail(pixels)
+        corrected = None
+        if pixels.dtype in POINT_PREVIEW_DTYPES and point and 1 <= point <= len(self.pair.point_luts):
+            corrected = _point_thumbnail(pixels, self.pair.point_luts[point - 1])
+        else:
+            point = 0
+        if not self.pair.points:
+            return self.original, corrected
+        marked = self.original.copy()
+        _mark_neutral_points(marked, self.pair.points, point)
+        return marked, corrected
+
+    def render(self, point=0):
+        # 多点综合预览已在本批独立的 previews 目录中，文件名为图片序号。
+        combined = Path(self.pair.combined_preview)
+        before = combined.with_suffix(f".source-{point}.png")
+        after = combined.with_suffix(f".point-{point}.png") if point else combined
+        if before.is_file() and after.is_file():
+            return str(before), str(after)
+
+        marked, corrected = self.images(point)
+        if corrected is None:
+            after = combined
+            _save_preview(marked, before)
+        else:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                left = pool.submit(_save_preview, marked, before)
+                _save_preview(corrected, after)
+                left.result()
+        return str(before), str(after)
 
 
 def _mark_neutral_points(image, points, selected=0):
