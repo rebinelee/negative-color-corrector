@@ -1,7 +1,9 @@
 """Web 端批处理。原始像素只经共用读写模块与 Engine，缩略图仅用于显示。"""
 
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import mkdtemp
+from time import monotonic, sleep
 from typing import NamedTuple
 from urllib.parse import urlsplit
 from zipfile import ZipFile
@@ -20,6 +22,34 @@ from core.pipeline import PipelineOptions, build_correction_config
 POINT_PREVIEW_DTYPES = (np.uint8, np.uint16)
 
 
+@dataclass(frozen=True)
+class Upload:
+    path: str
+    size: int | None
+    # 同次提交的失败回显不再额外等待，下一次提交会重新计时。
+    deadline: float = field(default_factory=lambda: monotonic() + 30)
+
+    def __fspath__(self):
+        return self.path
+
+
+def _ready_path(path):
+    # Windows 上重复上传时，Gradio 可能先返回缓存路径，再在后台覆盖同名文件。
+    if not isinstance(path, Upload):
+        return path
+    source = Path(path)
+    while path.size is not None:
+        try:
+            if source.stat().st_size == path.size:
+                break
+        except FileNotFoundError:
+            pass
+        if monotonic() >= path.deadline:
+            raise TimeoutError(f"{source.name} 上传缓存未写入完整，请稍后重试。")
+        sleep(0.05)
+    return path.path
+
+
 class PreviewPair(NamedTuple):
     source: str
     target: str
@@ -36,8 +66,8 @@ def _thumbnail(pixels: np.ndarray) -> Image.Image:
     return image
 
 
-def preview(path: str) -> Image.Image:
-    return _thumbnail(read_rgb(path))
+def preview(path: str | Upload) -> Image.Image:
+    return _thumbnail(read_rgb(_ready_path(path)))
 
 
 def compare_previews(pair: PreviewPair, point: int = 0):
@@ -173,7 +203,7 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
             while target.exists():
                 target = output_dir / f"{source.stem}_{suffix}{source.suffix}"
                 suffix += 1
-            image, source_dtype = load_image_with_dtype(path)
+            image, source_dtype = load_image_with_dtype(_ready_path(path))
             result = Engine(config).correct(image, point_previews=source_dtype in POINT_PREVIEW_DTYPES)
             del image
             combined_preview = target

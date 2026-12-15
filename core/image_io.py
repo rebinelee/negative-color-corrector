@@ -56,6 +56,9 @@ def _read_tiff(path: Path) -> np.ndarray:
             pixels = page.asarray()
         except Exception as exc:
             if page.bitspersample == 16:
+                if any(offset + count > tiff.filehandle.size
+                       for offset, count in zip(page.dataoffsets, page.databytecounts)):
+                    raise RuntimeError("16-bit TIFF 像素数据不完整，请检查原文件或重新上传。") from exc
                 raise RuntimeError(
                     "无法无损读取 16-bit TIFF，请检查文件并安装 imagecodecs"
                 ) from exc

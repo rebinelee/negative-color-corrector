@@ -19,6 +19,49 @@ from ui.processing import PreviewPair, correct_files
 
 @unittest.skipUnless(find_spec("gradio"), "未安装可选的 Gradio 依赖")
 class GradioStartupTests(unittest.TestCase):
+    def test_repeated_upload_waits_for_cache_before_preview_and_correction(self):
+        import gradio as gr
+        from gradio.state_holder import SessionState
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "GRADIO_ANALYTICS_ENABLED": "False", "GRADIO_TEMP_DIR": folder,
+            "NCC_CONFIG_PATH": str(Path(folder) / "config.json5"),
+        }):
+            Path(folder, "config.json5").write_text(
+                '{detector:{mode:"heuristic",provider:"ollama"},correction:{warmth_style:"none"}}')
+            path = Path(folder) / "scan.tif"
+            if find_spec("tifffile"):
+                import tifffile
+
+                tifffile.imwrite(path, np.full((48, 64, 3), 32000, dtype=np.uint16), photometric="rgb")
+            else:
+                Image.new("RGB", (64, 48), "gray").save(path)
+            complete = path.read_bytes()
+            payload = [{"path": str(path), "size": len(complete), "meta": {"_type": "gradio.FileData"}}]
+            demo = build_demo()
+            state = SessionState(demo)
+            files = next(c for c in demo.blocks.values() if isinstance(c, gr.File) and c.interactive)
+            run = next(c for c in demo.blocks.values()
+                       if isinstance(c, gr.Button) and c.value == "开始校色")
+            deps = demo.config["dependencies"]
+            handlers = {dep["targets"][0][0]: i for i, dep in enumerate(deps) if dep["targets"]}
+
+            async def check():
+                # 重复上传时，Gradio 返回原缓存路径后才在后台覆盖文件。
+                for button in (files, run):
+                    path.write_bytes(complete[:512])
+                    event = handlers[button._id]
+                    inputs = [payload if i == files._id else None for i in deps[event]["inputs"]]
+                    with patch("ui.processing.sleep",
+                               side_effect=lambda _: path.write_bytes(complete)) as wait:
+                        result = await demo.process_api(event, inputs, state=state)
+                    data = result["data"]
+                    self.assertIn("已选择 1" if button is files else "完成 1/1", data[7])
+                    self.assertIsNotNone(data[1])
+                    wait.assert_called_once()
+
+            asyncio.run(check())
+
     def test_batch_reports_progress_without_a_tracked_iterable(self):
         import gradio as gr
 

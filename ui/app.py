@@ -170,6 +170,7 @@ def _controls(gr):
 
 def build_demo():
     import gradio as gr
+    from ui.upload import ScanFiles
 
     # Gradio 6 将外观参数从 Blocks 移到了 launch。
     style = {} if "css" in signature(gr.Blocks.launch).parameters else _appearance(gr)
@@ -191,7 +192,7 @@ def build_demo():
                 )
 
                 def uploader(kind):
-                    return gr.File(
+                    return ScanFiles(
                         label=f"上传原图 · 最多 {BATCH_LIMIT} 张", file_count=kind, type="filepath",
                         file_types=sorted(IMAGE_EXTENSIONS) if kind == "multiple" else None,
                         interactive=True, height=155, value=None,

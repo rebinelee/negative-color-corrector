@@ -19,7 +19,7 @@ from core.model_provider import PROVIDERS
 from core.pipeline import PipelineOptions, build_correction_config
 from main import main
 from ui.app import INHERIT, _compare, _config_summary, _options
-from ui.processing import correct_files, package_outputs
+from ui.processing import Upload, correct_files, package_outputs, preview
 
 
 class WebPipelineTests(unittest.TestCase):
@@ -593,6 +593,30 @@ class WebPipelineTests(unittest.TestCase):
                 self.assertIn("校色失败", report)
                 self.assertIn("401", report)
             self.assertNotIn("temporary-key", report + output.getvalue())
+
+    def test_incomplete_upload_times_out_without_decoding_or_blocking_other_files(self):
+        upload = Upload(str(self.source), self.source.stat().st_size + 1)
+        with patch("ui.processing.monotonic", return_value=float("inf")), patch("ui.processing.sleep") as wait:
+            with self.assertRaisesRegex(TimeoutError, "上传缓存"):
+                preview(upload)
+            pairs, report = correct_files([upload, self.source], PipelineOptions(), self.root)
+        wait.assert_not_called()
+        self.assertEqual(len(pairs), 1, report)
+        self.assertIn("上传缓存", report)
+        self.assertNotIn("imagecodecs", report)
+
+    @unittest.skipUnless(find_spec("tifffile"), "需 tifffile")
+    def test_truncated_16_bit_tiff_reports_incomplete_pixels(self):
+        import tifffile
+
+        self.source = self.root / "scan.tif"
+        tifffile.imwrite(self.source, self.pixels.astype(np.uint16), photometric="rgb")
+        self.source.write_bytes(self.source.read_bytes()[:-1024])
+        pairs, report = self.web()
+        self.assertFalse(pairs)
+        self.assertIn("像素数据不完整", report)
+        self.assertNotIn("imagecodecs", report)
+        self.post.assert_not_called()
 
     @unittest.skipUnless(find_spec("tifffile"), "需 tifffile")
     def test_tiff_grayscale_rgba_and_missing_codec(self):
