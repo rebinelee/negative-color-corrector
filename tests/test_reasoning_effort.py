@@ -18,6 +18,24 @@ def _fake_response():
 
 
 class TemperatureTests(unittest.TestCase):
+    def test_openrouter_retries_when_upstream_rejects_temperature(self):
+        for raw in (
+            '{"error":{"param":"temperature","message":"Unsupported value"}}',
+            {"error": {"message": "Temperature is not supported"}},
+            "Unsupported parameter: temperature",
+        ):
+            rejected = Mock(ok=False, status_code=400, text="Provider returned error")
+            rejected.json.return_value = {
+                "error": {"message": rejected.text, "metadata": {"raw": raw}}
+            }
+            with self.subTest(raw=raw), patch(
+                "core.cast_detector.requests.post", side_effect=[rejected, _fake_response()]
+            ) as post:
+                _call_vlm_api("https://openrouter.ai/api/v1", "", "openai/o3", "prompt", "image")
+                first, retry = post.call_args_list
+                self.assertEqual(first.kwargs["json"]["temperature"], 0.1)
+                self.assertNotIn("temperature", retry.kwargs["json"])
+
     def test_rejected_temperature_retries_without_changing_other_options(self):
         for status, body in (
             (400, {"error": {"param": "temperature", "message": "Unsupported value"}}),

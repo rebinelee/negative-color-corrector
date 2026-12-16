@@ -455,6 +455,14 @@ def _encode_image_bytes(
     return buf.getvalue()
 
 
+def _is_temperature_error(error) -> bool:
+    if isinstance(error, dict):
+        if error.get("param"):
+            return error["param"] == "temperature"
+        error = error.get("message", error.get("detail", ""))
+    return "temperature" in str(error).lower()
+
+
 def _temperature_rejected(resp: requests.Response) -> bool:
     """仅在参数校验错误指向 temperature 时使用服务端默认温度。"""
     if resp.status_code not in (400, 422):
@@ -462,13 +470,21 @@ def _temperature_rejected(resp: requests.Response) -> bool:
     try:
         data = resp.json()
     except ValueError:
-        return "temperature" in resp.text.lower()
+        return _is_temperature_error(resp.text)
     error = data.get("error", data) if isinstance(data, dict) else data
-    if isinstance(error, dict):
-        if error.get("param"):
-            return error["param"] == "temperature"
-        error = error.get("message", error.get("detail", ""))
-    return "temperature" in str(error).lower()
+    rejected = _is_temperature_error(error)
+    if rejected or not isinstance(error, dict) or error.get("param"):
+        return rejected
+
+    # OpenRouter 可能只在 metadata.raw 中提供上游服务的具体错误。
+    metadata = error.get("metadata")
+    raw = metadata.get("raw") if isinstance(metadata, dict) else None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return _is_temperature_error(raw)
+    return _is_temperature_error(raw.get("error", raw) if isinstance(raw, dict) else raw)
 
 
 def _call_vlm_api(
