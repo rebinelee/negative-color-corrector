@@ -142,6 +142,20 @@ class WebPipelineTests(unittest.TestCase):
         self.assertEqual(pairs[0].points, ((0.25, 0.5), (0.5, 0.5), (0.75, 0.5)))
         self.assertEqual(len(pairs[0].point_luts), 3)
 
+    def test_marker_hits_follow_displaced_numbers_and_nearest_center(self):
+        from ui.processing import _marker_at
+
+        size = (1600, 900)
+        points = ((1.0, 0.0), (0.5, 0.5), (0.51, 0.5))
+        # 右上角的编号被挪到采样点左下方，两个靠近的圆心都应能点到。
+        for position, expected in [
+            ((1599, 0), 1), ((1533, 66), 1), ((1566, 33), 1),
+            ((802, 450), 2), ((812, 450), 3), ((400, 200), None),
+            ((1600, 0), None), ((None, None), None), (None, None),
+        ]:
+            with self.subTest(position=position):
+                self.assertEqual(_marker_at(size, points, position), expected)
+
     @unittest.skipUnless(find_spec("tifffile"), "需要 tifffile")
     def test_excess_references_skip_lut_allocation_but_keep_combined_result(self):
         import tifffile

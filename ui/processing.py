@@ -102,6 +102,19 @@ class PointPreviews:
     def __init__(self, pair: PreviewPair):
         self.pair = pair
         self.original = None
+        self.radio_source = None
+
+    def point_at(self, position):
+        """按 Gradio 返回的原图预览像素坐标，查找命中的标注。"""
+        if not self.pair.point_luts:
+            return None
+        if self.original is None:
+            # 切回缓存图片时没有内存缩图，只读取同尺寸综合预览的 PNG 文件头。
+            with Image.open(self.pair.combined_preview) as image:
+                size = image.size
+        else:
+            size = self.original.size
+        return _marker_at(size, self.pair.points, position)
 
     def images(self, point):
         """生成标记图和单点结果。综合结果已存在，交由调用方直接复用。"""
@@ -139,18 +152,14 @@ class PointPreviews:
         return str(before), str(after)
 
 
-def _mark_neutral_points(image, points, selected=0):
-    """按 VLM 返回顺序标注，编号放在采样中心旁边。"""
-    draw = ImageDraw.Draw(image)
-    w, h = image.size
+def _marker_layout(size, points):
+    """绘制和点击检测共用位置，尤其是避开边界或其他采样点的编号。"""
+    w, h = size
     centers = [(round(x * (w - 1)), round(y * (h - 1))) for x, y in points]
     radius = max(6, round(max(w, h) / 48))
-    stroke = max(1, radius // 8)
-    colors = ["#ffcf40" if i == selected else "#38f5ff" for i in range(1, len(centers) + 1)]
+    labels = []
     if len(centers) > 1:
-        font = ImageFont.load_default(size=round(radius * 1.4))
-        labels = []
-        for number, (x, y) in enumerate(centers, 1):
+        for x, y in centers:
             candidates = [
                 (min(w - radius - 1, max(radius, x + dx * radius)),
                  min(h - radius - 1, max(radius, y + dy * radius)))
@@ -159,8 +168,45 @@ def _mark_neutral_points(image, points, selected=0):
             def clearance(pos):
                 return min((pos[0] - a)**2 + (pos[1] - b)**2 for a, b in centers + labels)
 
-            a, b = max(candidates, key=clearance)
-            labels.append((a, b))
+            labels.append(max(candidates, key=clearance))
+    return centers, labels, radius
+
+
+def _marker_at(size, points, position):
+    if not isinstance(position, (list, tuple)) or len(position) != 2:
+        return None
+    if not all(isinstance(v, int) and 0 <= v < limit for v, limit in zip(position, size)):
+        return None
+    px, py = position
+    centers, labels, radius = _marker_layout(size, points)
+    # 缩放后小圆环也按编号大小响应。重叠时优先最近的圆心，再判断连线。
+    hits = []
+    lines = []
+    for i, ((x, y), (a, b)) in enumerate(zip(centers, labels), 1):
+        hits.append(((px-x)**2 + (py-y)**2, i))
+        hits.append(((px-a)**2 + (py-b)**2, i))
+        dx, dy = a - x, b - y
+        length2 = dx*dx + dy*dy
+        dot = (px-x)*dx + (py-y)*dy
+        if 0 < dot < length2:
+            lines.append((((px-x)*dy - (py-y)*dx)**2 / length2, i))
+    for distances, tolerance in ((hits, radius), (lines, radius / 3)):
+        if distances:
+            distance2, number = min(distances)
+            if distance2 <= tolerance**2:
+                return number
+    return None
+
+
+def _mark_neutral_points(image, points, selected=0):
+    """按 VLM 返回顺序标注，编号放在采样中心旁边。"""
+    draw = ImageDraw.Draw(image)
+    centers, labels, radius = _marker_layout(image.size, points)
+    stroke = max(1, radius // 8)
+    colors = ["#ffcf40" if i == selected else "#38f5ff" for i in range(1, len(centers) + 1)]
+    if labels:
+        font = ImageFont.load_default(size=round(radius * 1.4))
+        for number, ((x, y), (a, b)) in enumerate(zip(centers, labels), 1):
             color = colors[number - 1]
             draw.line((x, y, a, b), fill=color, width=stroke)
             draw.ellipse((a-radius, b-radius, a+radius, b+radius),
