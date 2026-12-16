@@ -321,48 +321,36 @@ AI 模型判断以下维度：
 
 ## 效果对比
 
-### IMG181（室内纸张）
+两组图从左到右依次为底片原图、Lightroom 人工校色和 VLM 综合校色。人工校色图来自 `IMG181.JPG` 和 `IMG182.JPG`。VLM 校色使用对应的 16 位底片扫描文件 `IMG181-2.TIF` 和 `IMG182-2.TIF`。
 
-![IMG181 对比](labeled_181_cn.jpg)
+`gemini-4-hydrogen` 在每张预览图中选取 3 个中性灰参考点，程序在原片上采样并校色。思考强度为 `high`，色阶两端各裁剪 `0.2%`，暖调关闭（`-w none`）。
 
-`-w none`（无色偏）模式下，启发式校色和 VLM 校色结果完全一致，白底更干净，消除了暖调预设带来的黄调。
+### IMG181-2（室内便签墙）
 
-### IMG182（户外建筑）
+![IMG181-2 室内便签墙，底片原图、人工校色与 VLM 综合校色对比](labeled_181_cn.jpg)
 
-![IMG182 对比](labeled_182_cn.jpg)
+观察画面中央的浅色便签。与人工校色相比，VLM 综合校色后的纸面黄调较淡。
 
-同样，无色偏模式下的校色结果更中性自然。建筑灰调还原准确，天空和树叶的颜色也更真实。
+### IMG182-2（户外街景）
+
+![IMG182-2 户外街景，底片原图、人工校色与 VLM 综合校色对比](labeled_182_cn.jpg)
+
+观察建筑外墙和路面。人工校色后略偏粉，VLM 综合校色后偏蓝灰。
 
 ### 中性灰多点预览
 
-在 Web UI 的「中性灰参考点」中切换编号，左侧底片会用黄色标出当前点，右侧显示对应的校色效果。每组第一行是综合结果。向下对比同一处白纸或灰墙，能看出参考点对画面色调的影响。
+下表第一行对应上方两张对比图最右侧的 VLM 综合校色结果。其余三行分别用黄色标出当前参考点，单点预览沿用综合结果的色阶，只改变通道补偿。
 
-以下预览由 Web UI 直接生成，输入为两张 16 位 TIFF 负片。选点模型为 `gemini-3.1-flash-lite`，思考强度为 `high`，色阶双侧各裁剪 `0.2%`，暖调关闭（`none`）。单点预览沿用综合结果的色阶，只替换通道补偿。下载文件始终使用综合结果。
+| 选点 | 室内便签墙 · 底片 | 室内便签墙 · 校色 | 户外街景 · 底片 | 户外街景 · 校色 |
+| :---: | :---: | :---: | :---: | :---: |
+| **综合** | ![IMG181-2 室内便签墙，底片上的三个参考点](docs/reference-points/img181-2-combined-scan.webp) | ![IMG181-2 室内便签墙，三个参考点的综合校色预览](docs/reference-points/img181-2-combined-color.webp) | ![IMG182-2 户外街景，底片上的三个参考点](docs/reference-points/img182-2-combined-scan.webp) | ![IMG182-2 户外街景，三个参考点的综合校色预览](docs/reference-points/img182-2-combined-color.webp) |
+| **参考点 1** | ![IMG181-2 室内便签墙，底片上高亮显示参考点 1](docs/reference-points/img181-2-point-1-scan.webp) | ![IMG181-2 室内便签墙，仅用参考点 1 的校色预览](docs/reference-points/img181-2-point-1-color.webp) | ![IMG182-2 户外街景，底片上高亮显示参考点 1](docs/reference-points/img182-2-point-1-scan.webp) | ![IMG182-2 户外街景，仅用参考点 1 的校色预览](docs/reference-points/img182-2-point-1-color.webp) |
+| **参考点 2** | ![IMG181-2 室内便签墙，底片上高亮显示参考点 2](docs/reference-points/img181-2-point-2-scan.webp) | ![IMG181-2 室内便签墙，仅用参考点 2 的校色预览](docs/reference-points/img181-2-point-2-color.webp) | ![IMG182-2 户外街景，底片上高亮显示参考点 2](docs/reference-points/img182-2-point-2-scan.webp) | ![IMG182-2 户外街景，仅用参考点 2 的校色预览](docs/reference-points/img182-2-point-2-color.webp) |
+| **参考点 3** | ![IMG181-2 室内便签墙，底片上高亮显示参考点 3](docs/reference-points/img181-2-point-3-scan.webp) | ![IMG181-2 室内便签墙，仅用参考点 3 的校色预览](docs/reference-points/img181-2-point-3-color.webp) | ![IMG182-2 户外街景，底片上高亮显示参考点 3](docs/reference-points/img182-2-point-3-scan.webp) | ![IMG182-2 户外街景，仅用参考点 3 的校色预览](docs/reference-points/img182-2-point-3-color.webp) |
 
-#### IMG181-2 · 室内便签
+与各自的综合结果相比，室内便签墙的浅色便签在参考点 2 的预览中偏冷，在参考点 3 的预览中黄调更明显。户外街景选用路面上的参考点 1 时，建筑外墙和路面更偏蓝。
 
-对比画面中央的便签，参考点 2 的预览明显偏橙，参考点 1 和 3 的预览偏冷。
-
-| 选点 | 底片上的采样位置 | 校色预览 |
-| :---: | :---: | :---: |
-| **综合** | ![IMG181-2 三个采样点的位置](docs/reference-points/img181-2-combined-scan.webp) | ![IMG181-2 综合校色预览](docs/reference-points/img181-2-combined-color.webp) |
-| **参考点 1** | ![IMG181-2 高亮第 1 个采样点](docs/reference-points/img181-2-point-1-scan.webp) | ![IMG181-2 参考点 1 的校色预览](docs/reference-points/img181-2-point-1-color.webp) |
-| **参考点 2** | ![IMG181-2 高亮第 2 个采样点](docs/reference-points/img181-2-point-2-scan.webp) | ![IMG181-2 参考点 2 的校色预览](docs/reference-points/img181-2-point-2-color.webp) |
-| **参考点 3** | ![IMG181-2 高亮第 3 个采样点](docs/reference-points/img181-2-point-3-scan.webp) | ![IMG181-2 参考点 3 的校色预览](docs/reference-points/img181-2-point-3-color.webp) |
-
-<details>
-<summary><strong>IMG182-3 · 展开查看户外街景的四种预览</strong></summary>
-
-对比上方的建筑外墙和下方的路面。参考点 1 的预览偏暖，参考点 3 的预览偏蓝，参考点 2 最接近综合结果。
-
-| 选点 | 底片上的采样位置 | 校色预览 |
-| :---: | :---: | :---: |
-| **综合** | ![IMG182-3 三个采样点的位置](docs/reference-points/img182-3-combined-scan.webp) | ![IMG182-3 综合校色预览](docs/reference-points/img182-3-combined-color.webp) |
-| **参考点 1** | ![IMG182-3 高亮第 1 个采样点](docs/reference-points/img182-3-point-1-scan.webp) | ![IMG182-3 参考点 1 的校色预览](docs/reference-points/img182-3-point-1-color.webp) |
-| **参考点 2** | ![IMG182-3 高亮第 2 个采样点](docs/reference-points/img182-3-point-2-scan.webp) | ![IMG182-3 参考点 2 的校色预览](docs/reference-points/img182-3-point-2-color.webp) |
-| **参考点 3** | ![IMG182-3 高亮第 3 个采样点](docs/reference-points/img182-3-point-3-scan.webp) | ![IMG182-3 参考点 3 的校色预览](docs/reference-points/img182-3-point-3-color.webp) |
-
-</details>
+在 Web UI 的「中性灰参考点」中切换编号即可查看单点预览，下载文件始终使用综合结果。
 
 ---
 
