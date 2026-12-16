@@ -356,6 +356,7 @@ class WebPipelineTests(unittest.TestCase):
             self.assertEqual(call.kwargs["headers"]["Authorization"], "Bearer saved-key")
             self.assertEqual(call.kwargs["json"]["model"], "local/vision:latest")
             self.assertEqual(call.kwargs["json"]["reasoning_effort"], "high")
+            self.assertEqual(call.kwargs["json"]["temperature"], 0.1)
             self.assertEqual(call.kwargs["timeout"], 51)
         for secret in ("saved-key", "other-key"):
             self.assertNotIn(secret, report + _config_summary())

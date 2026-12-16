@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +16,78 @@ def _fake_response():
         "choices": [{"message": {"content": '{"cast": "ok"}'}}]
     }
     return response
+
+
+class TemperatureTests(unittest.TestCase):
+    def test_openrouter_retries_when_upstream_rejects_temperature(self):
+        for raw in (
+            '{"error":{"param":"temperature","message":"Unsupported value"}}',
+            {"error": {"message": "Temperature is not supported"}},
+            "Unsupported parameter: temperature",
+        ):
+            rejected = Mock(ok=False, status_code=400, text="Provider returned error")
+            rejected.json.return_value = {
+                "error": {"message": rejected.text, "metadata": {"raw": raw}}
+            }
+            with self.subTest(raw=raw), patch(
+                "core.cast_detector.requests.post", side_effect=[rejected, _fake_response()]
+            ) as post:
+                _call_vlm_api("https://openrouter.ai/api/v1", "", "openai/o3", "prompt", "image")
+                first, retry = post.call_args_list
+                self.assertEqual(first.kwargs["json"]["temperature"], 0.1)
+                self.assertNotIn("temperature", retry.kwargs["json"])
+
+    def test_rejected_temperature_retries_without_changing_other_options(self):
+        for status, body in (
+            (400, {"error": {"param": "temperature", "message": "Unsupported value"}}),
+            (422, {"error": {"message": "Temperature must be the default"}}),
+            (422, {"detail": [{"loc": ["body", "temperature"], "msg": "Extra field"}]}),
+            (422, {"detail": [{"loc": ["body"], "msg": "Temperature must be the default"}]}),
+        ):
+            rejected = Mock(ok=False, status_code=status)
+            rejected.json.return_value = body
+            with self.subTest(status=status, body=body), patch(
+                "core.cast_detector.requests.post", side_effect=[rejected, _fake_response()]
+            ) as post:
+                result = _call_vlm_api("https://openrouter.ai/api/v1", "test-key",
+                                       "openai/o3", "prompt", "image", reasoning_effort="high")
+                self.assertEqual(result, '{"cast": "ok"}')
+                first, retry = post.call_args_list
+                self.assertEqual(first.args, retry.args)
+                self.assertNotIn("temperature", retry.kwargs["json"])
+                self.assertEqual(first.kwargs, {
+                    **retry.kwargs, "json": {**retry.kwargs["json"], "temperature": 0.1}
+                })
+
+    def test_echoed_input_does_not_trigger_temperature_retry(self):
+        validation = {"detail": [{
+            "loc": ["body", "model"], "msg": "Field required",
+            "input": {"temperature": 0.1, "messages": []},
+        }]}
+        wrapped = {"error": {"message": "Provider returned error",
+                             "metadata": {"raw": json.dumps(validation)}}}
+        for status, body in ((422, validation), (400, wrapped)):
+            rejected = Mock(ok=False, status_code=status, text="Invalid request")
+            rejected.json.return_value = body
+            with self.subTest(status=status), patch(
+                "core.cast_detector.requests.post", return_value=rejected
+            ) as post:
+                with self.assertRaisesRegex(RuntimeError, str(status)):
+                    _call_vlm_api("https://openrouter.ai/api/v1", "", "model", "prompt", "image")
+                post.assert_called_once()
+
+    @patch("core.cast_detector.requests.post")
+    def test_no_temperature_retry_for_unrelated_errors(self, post):
+        for status, param in ((400, "reasoning_effort"), (429, "temperature")):
+            with self.subTest(status=status):
+                post.reset_mock()
+                post.return_value = Mock(ok=False, status_code=status, text="")
+                post.return_value.json.return_value = {
+                    "error": {"param": param, "message": "Request failed"}
+                }
+                with self.assertRaisesRegex(RuntimeError, str(status)):
+                    _call_vlm_api("https://example.invalid/v1", "", "model", "prompt", "")
+                post.assert_called_once()
 
 
 class ReasoningEffortTests(unittest.TestCase):
