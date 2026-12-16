@@ -27,6 +27,7 @@ REASONING_EFFORT_CHOICES = (
 )
 
 VLM_MAX_IMAGE_EDGE = 4096
+VLM_TEMPERATURE = 0.1
 
 
 @dataclass
@@ -454,6 +455,22 @@ def _encode_image_bytes(
     return buf.getvalue()
 
 
+def _temperature_rejected(resp: requests.Response) -> bool:
+    """仅在参数校验错误指向 temperature 时使用服务端默认温度。"""
+    if resp.status_code not in (400, 422):
+        return False
+    try:
+        data = resp.json()
+    except ValueError:
+        return "temperature" in resp.text.lower()
+    error = data.get("error", data) if isinstance(data, dict) else data
+    if isinstance(error, dict):
+        if error.get("param"):
+            return error["param"] == "temperature"
+        error = error.get("message", error.get("detail", ""))
+    return "temperature" in str(error).lower()
+
+
 def _call_vlm_api(
     api_base: str,
     api_key: str,
@@ -483,9 +500,10 @@ def _call_vlm_api(
 
     effort = _normalize_reasoning_effort(reasoning_effort)
 
-    # 输出长度和采样温度使用 API 默认值，避免模型间参数不兼容。
+    # 低温采样减少选点和偏色判断的波动，输出长度仍由 API 决定。
     payload = {
         "model": model,
+        "temperature": VLM_TEMPERATURE,
         "messages": [
             {
                 "role": "user",
@@ -522,13 +540,12 @@ def _call_vlm_api(
     # 确定 API URL
     url = f"{base}/chat/completions"
 
-    # 发送请求
-    resp = requests.post(
-        url,
-        headers=headers,
-        json=payload,
-        timeout=timeout,
-    )
+    resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+    if not resp.ok and _temperature_rejected(resp):
+        print("[VLM] 接口拒绝 temperature，改用默认温度重试")
+        payload = payload.copy()
+        del payload["temperature"]
+        resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
     if not resp.ok:
         # 尝试提取 API 返回的错误信息
         try:

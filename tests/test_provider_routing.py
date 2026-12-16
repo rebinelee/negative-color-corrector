@@ -147,6 +147,9 @@ class ProviderRoutingTests(unittest.TestCase):
         for request in post.call_args_list:
             self.assertEqual(request.args[0], base + "/chat/completions")
             self.assertNotIn("Authorization", request.kwargs["headers"])
+            self.assertEqual(request.kwargs["json"]["temperature"], 0.1)
+            self.assertNotIn("max_tokens", request.kwargs["json"])
+            self.assertNotIn("max_completion_tokens", request.kwargs["json"])
 
     @patch("core.cast_detector.requests.post")
     def test_invalid_optional_provider_allows_offline_correction(self, post):

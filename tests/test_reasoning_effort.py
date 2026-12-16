@@ -17,6 +17,41 @@ def _fake_response():
     return response
 
 
+class TemperatureTests(unittest.TestCase):
+    def test_rejected_temperature_retries_without_changing_other_options(self):
+        for status, body in (
+            (400, {"error": {"param": "temperature", "message": "Unsupported value"}}),
+            (422, {"error": {"message": "Temperature must be the default"}}),
+        ):
+            rejected = Mock(ok=False, status_code=status)
+            rejected.json.return_value = body
+            with self.subTest(status=status), patch(
+                "core.cast_detector.requests.post", side_effect=[rejected, _fake_response()]
+            ) as post:
+                result = _call_vlm_api("https://openrouter.ai/api/v1", "test-key",
+                                       "openai/o3", "prompt", "image", reasoning_effort="high")
+                self.assertEqual(result, '{"cast": "ok"}')
+                first, retry = post.call_args_list
+                self.assertEqual(first.args, retry.args)
+                self.assertNotIn("temperature", retry.kwargs["json"])
+                self.assertEqual(first.kwargs, {
+                    **retry.kwargs, "json": {**retry.kwargs["json"], "temperature": 0.1}
+                })
+
+    @patch("core.cast_detector.requests.post")
+    def test_no_temperature_retry_for_unrelated_errors(self, post):
+        for status, param in ((400, "reasoning_effort"), (429, "temperature")):
+            with self.subTest(status=status):
+                post.reset_mock()
+                post.return_value = Mock(ok=False, status_code=status, text="")
+                post.return_value.json.return_value = {
+                    "error": {"param": param, "message": "Request failed"}
+                }
+                with self.assertRaisesRegex(RuntimeError, str(status)):
+                    _call_vlm_api("https://example.invalid/v1", "", "model", "prompt", "")
+                post.assert_called_once()
+
+
 class ReasoningEffortTests(unittest.TestCase):
     def _post_payload(self, api_base, model, reasoning_effort):
         with patch(
