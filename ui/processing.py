@@ -178,26 +178,26 @@ def _marker_at(size, points, position):
     if not all(isinstance(v, int) and 0 <= v < limit for v, limit in zip(position, size)):
         return None
     px, py = position
-    centers, labels, radius, stroke = _marker_layout(size, points)
-    # 先匹配实际圆环、编号和连线，最后才扩大点击范围，避免遮住其他点的连线。
-    circles = []
+    layout = _marker_layout(size, points)
+    # 将落点平移到单像素画布，按显示顺序绘制点号。重叠时以最后可见的笔画为准。
+    pixel = Image.new("I", (1, 1))
+    _draw_markers(pixel, layout, hit_at=position)
+    visible = pixel.getpixel((0, 0))
+    if visible:
+        return visible
+
+    # 没有点到笔画时，才按最近的圆心或连线扩大响应范围。
+    centers, labels, radius, _ = layout
     padding = []
     lines = []
     for i, ((x, y), (a, b)) in enumerate(zip(centers, labels), 1):
-        center_dist = (px - x)**2 + (py - y)**2
-        if center_dist <= (radius // 2 + stroke + 0.5)**2:
-            circles.append((center_dist, i))
-        else:
-            padding.append((center_dist, i))
-        circles.append(((px - a)**2 + (py - b)**2, i))
+        padding.append(((px - x)**2 + (py - y)**2, i))
         dx, dy = a - x, b - y
         length2 = dx*dx + dy*dy
         dot = (px-x)*dx + (py-y)*dy
         if 0 < dot < length2:
             lines.append((((px-x)*dy - (py-y)*dx)**2 / length2, i))
-    # Pillow 将圆边和线边取到像素格，边界保留半个像素。
-    for distances, tolerance in ((circles, radius + 0.5), (lines, stroke / 2 + 0.5),
-                                 (padding, radius), (lines, radius / 3)):
+    for distances, tolerance in ((padding, radius), (lines, radius / 3)):
         if distances:
             distance2, number = min(distances)
             if distance2 <= tolerance**2:
@@ -207,20 +207,35 @@ def _marker_at(size, points, position):
 
 def _mark_neutral_points(image, points, selected=0):
     """按 VLM 返回顺序标注，编号放在采样中心旁边。"""
+    _draw_markers(image, _marker_layout(image.size, points), selected)
+
+
+def _draw_markers(image, layout, selected=0, hit_at=None):
+    """预览用颜色绘制，点击检测用所属点号绘制相同的图形。"""
     draw = ImageDraw.Draw(image)
-    centers, labels, radius, stroke = _marker_layout(image.size, points)
-    colors = ["#ffcf40" if i == selected else "#38f5ff" for i in range(1, len(centers) + 1)]
+    centers, labels, radius, stroke = layout
+    if hit_at is not None:
+        px, py = hit_at
+        centers = [(x - px, y - py) for x, y in centers]
+        labels = [(x - px, y - py) for x, y in labels]
+        colors = range(1, len(centers) + 1)
+    else:
+        colors = ["#ffcf40" if i == selected else "#38f5ff" for i in range(1, len(centers) + 1)]
     if labels:
-        font = ImageFont.load_default(size=round(radius * 1.4))
+        if hit_at is None:
+            font = ImageFont.load_default(size=round(radius * 1.4))
         for number, ((x, y), (a, b)) in enumerate(zip(centers, labels), 1):
             color = colors[number - 1]
             draw.line((x, y, a, b), fill=color, width=stroke)
             draw.ellipse((a-radius, b-radius, a+radius, b+radius),
-                         fill=color if number == selected else "black", outline=color, width=stroke)
-            draw.text((a, b), str(number), font=font, anchor="mm",
-                      fill="black" if number == selected else "white")
+                         fill=color if hit_at is not None or number == selected else "black",
+                         outline=color, width=stroke)
+            if hit_at is None:
+                draw.text((a, b), str(number), font=font, anchor="mm",
+                          fill="black" if number == selected else "white")
     for (x, y), marker in zip(centers, colors):
-        for r, color in ((radius // 2 + stroke, "black"), (radius // 2, marker)):
+        border = marker if hit_at is not None else "black"
+        for r, color in ((radius // 2 + stroke, border), (radius // 2, marker)):
             draw.ellipse((x-r, y-r, x+r, y+r), outline=color, width=stroke)
 
 
