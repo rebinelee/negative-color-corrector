@@ -41,6 +41,38 @@ _CSS = """
 footer { display: none !important; }
 """
 
+# Gradio 4 的 Radio.select 会回送程序设置的选项。只有原生 input 事件代表用户操作。
+# 两种选点共用页面序号，即使请求乱序到达，较早的操作也不能覆盖新预览。
+_TRACK_REFERENCE = """
+() => {
+    const root = document.getElementById("workspace");
+    if (root.dataset.selectionSeq !== undefined) return [];
+    root.dataset.selectionSeq = 0;
+    root.addEventListener("input", event => {
+        if (event.target.matches('#reference input[type="radio"]')) {
+            root.dataset.radioChoice = event.target.value + ":" + ++root.dataset.selectionSeq;
+        }
+    }, true);
+    return [];
+}
+"""
+
+_RADIO_CLICK = """
+(state) => {
+    const root = document.getElementById("workspace");
+    const choice = root.dataset.radioChoice;
+    delete root.dataset.radioChoice;
+    return [state, choice || ""];
+}
+"""
+
+_MARKER_CLICK = """
+(state, key) => {
+    const root = document.getElementById("workspace");
+    return [state, key + ":" + ++root.dataset.selectionSeq];
+}
+"""
+
 
 def _appearance(gr):
     theme = gr.themes.Soft(
@@ -217,7 +249,7 @@ def build_demo():
                     choices = [(label, uuid4().hex) for label in labels]
                     targets = {key: (previews, i) for i, (_, key) in enumerate(choices)} if count > 1 else {}
                     return gr.Radio(
-                        label="中性灰参考点",
+                        label="中性灰参考点", elem_id="reference",
                         choices=choices, value=choices[0][1], interactive=True, visible=count > 1,
                         info="点击原图上的圆环或编号切换预览，当前点显示为黄色。下载和报告始终使用综合结果。",
                     ), targets, choices[0][1]
@@ -260,29 +292,28 @@ def build_demo():
                 return (*previews.render(), *point_selector(previews))
             return (*_compare(results, index), *point_selector())
 
-        def select_point(targets, key, evt: gr.SelectData):
-            if not isinstance(evt.value, str) or evt.value not in targets or key not in targets:
-                return (gr.skip(),) * 4
-            previews, point = targets[evt.value]
-            # Gradio 4 会回送程序同步的单选值。仅当用户从同一预览点过别的选项、
-            # 在响应到达前又选回原值时，才需要处理与页面预览相同的点号。
-            if evt.value == key and previews.radio_source != key:
-                return (gr.skip(),) * 4
-            images = previews.render(point)
-            previews.radio_source = key if evt.value != key else None
-            return (*images, evt.value, evt.value)
-
-        def select_marker(targets, key, evt: gr.SelectData):
-            # 图片事件只有坐标。随请求带上点击时的预览标识，防止旧图的坐标套用到新图。
-            if key in targets:
-                previews, _ = targets[key]
+        def select_point(targets, request, evt: gr.SelectData = None):
+            key, _, sequence = (request or "").partition(":")
+            if key not in targets:
+                return (gr.skip(),) * 3
+            previews, point = targets[key]
+            try:
+                sequence = int(sequence)
+            except ValueError:
+                return (gr.skip(),) * 3
+            if sequence <= previews.last_selection:
+                return (gr.skip(),) * 3
+            if evt is not None:
                 point = previews.point_at(evt.index)
-                for value, (_, i) in targets.items():
-                    if i == point:
-                        images = previews.render(point)
-                        previews.radio_source = None
-                        return (*images, value, value)
-            return (gr.skip(),) * 4
+                if point is None:
+                    return (gr.skip(),) * 3
+                key = next(value for value, (_, i) in targets.items() if i == point)
+            images = previews.render(point)
+            previews.last_selection = sequence
+            return (*images, key)
+
+        def select_radio(targets, request):
+            return select_point(targets, request)
 
         def submit(data, progress=gr.Progress()):
             try:
@@ -312,16 +343,17 @@ def build_demo():
 
         results = [pairs, before, after, selected, reference, point_targets, preview_key, downloads, report]
         demo.load(_config_summary, outputs=summary)
+        demo.load(None, js=_TRACK_REFERENCE, queue=False)
         source_type.input(uploader, inputs=source_type, outputs=files, queue=False)
         # 所有更新预览的操作按序执行，避免选点渲染期间被换成另一批结果。
         files.change(show_files, inputs=files, outputs=results, concurrency_id="compare")
         selected.input(select_image, inputs=[pairs, selected],
                        outputs=[before, after, reference, point_targets, preview_key],
                        concurrency_id="compare", trigger_mode="always_last")
-        point_outputs = [before, after, reference, preview_key]
-        reference.select(select_point, inputs=[point_targets, preview_key], outputs=point_outputs,
-                         concurrency_id="compare", trigger_mode="multiple", show_progress="hidden")
-        before.select(select_marker, inputs=[point_targets, preview_key], outputs=point_outputs,
+        point_outputs = [before, after, reference]
+        reference.select(select_radio, inputs=[point_targets, preview_key], outputs=point_outputs,
+                         js=_RADIO_CLICK, concurrency_id="compare", trigger_mode="multiple", show_progress="hidden")
+        before.select(select_point, inputs=[point_targets, preview_key], outputs=point_outputs, js=_MARKER_CLICK,
                       concurrency_id="compare", trigger_mode="multiple", show_progress="hidden")
         run.click(submit, inputs={files, filename, bundle, *controls.values()},
                   outputs=[*results, controls["api_key"], summary], concurrency_id="compare")

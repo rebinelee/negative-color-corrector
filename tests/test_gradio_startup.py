@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 from importlib.util import find_spec
+from itertools import count
 from pathlib import Path
 from unittest.mock import patch
 from urllib.request import ProxyHandler, build_opener
@@ -109,7 +110,8 @@ class GradioStartupTests(unittest.TestCase):
             handlers = {dep["targets"][0][0]: i for i, dep in enumerate(deps) if dep["targets"]}
             point_event = handlers[reference._id]
             marker_event = handlers[before._id]
-            skipped = [gr.skip()] * 4
+            skipped = [gr.skip()] * 3
+            sequence = count(1)
             points = ((0.25, 0.5), (0.5, 0.5), (0.75, 0.5))
             pairs = []
             for n in (3, 2, 0):
@@ -122,15 +124,17 @@ class GradioStartupTests(unittest.TestCase):
                 with patch("ui.app.correct_files", return_value=(batch, "ok")):
                     result = await demo.process_api(event, [None] * len(deps[event]["inputs"]), state=state)
                 data = result["data"]
-                return [*data[1:3], data[4]["value"], data[6]]
+                self.assertEqual(data[4]["value"], data[6])
+                return [*data[1:3], data[6]]
 
-            def click(key, point):
+            def click(point):
                 # 保留点击当时的完整请求，切图后不能用新图索引或新选项重建事件。
                 value = state[reference._id].choices[point][1]
-                return point_event, [None, key], gr.SelectData(reference, {"index": point, "value": value})
+                return point_event, [None, f"{value}:{next(sequence)}"], None
 
             def marker(key, x, y):
-                return marker_event, [None, key], gr.SelectData(before, {"index": [x, y], "value": None})
+                return (marker_event, [None, f"{key}:{next(sequence)}"],
+                        gr.SelectData(before, {"index": [x, y], "value": None}))
 
             async def deliver(request):
                 handler, inputs, event_data = request
@@ -139,64 +143,62 @@ class GradioStartupTests(unittest.TestCase):
 
             async def check():
                 combined = await submit(pairs)
-                key = combined[3]
-                first, third = click(key, 1), click(key, 3)
-                old_marker = marker(key, 16, 24)
+                key = combined[2]
+                # 三次操作均在首次渲染完成前发出，最后一次是主动选回综合校色。
+                first, middle, reset = click(1), marker(key, 47, 24), click(0)
                 first_preview = await deliver(first)
-                single = await deliver(click(first_preview[3], 3))
+                single = await deliver(middle)
+                self.assertEqual(await deliver(reset), combined)
                 for original, changed in zip(combined[:2], single[:2]):
                     self.assertNotEqual(original["path"], changed["path"])
-                self.assertEqual(single[2], third[2].value)
-                reset = click(single[3], 0)
-                echo = click(single[3], 3)
+                self.assertEqual(single[2], state[reference._id].choices[3][1])
+                echo = point_event, [None, ""], None
                 with patch("ui.processing.read_rgb", side_effect=AssertionError("重复读取原图")):
                     # 点击第三个圆心、编号和连线，与单选控件的两张预览及选中值一致。
                     for x, y in ((47, 24), (57, 12), (52, 18)):
-                        self.assertEqual(await deliver(reset), combined)
                         self.assertEqual(await deliver(marker(key, x, y)), single)
                         # Gradio 4 会回送刚才同步的单选值，不应再次渲染。
                         self.assertEqual(await deliver(echo), skipped)
+                        self.assertEqual(await deliver(click(0)), combined)
                     self.assertEqual(await deliver(marker(key, 1, 1)), skipped)
-                    # 连点两个标注，首个标注的回送可能晚于第二次切换。
-                    other = await deliver(old_marker)
-                    self.assertEqual(other, first_preview)
+                    # 两种操作共用顺序，迟到的请求和程序回送都不能覆盖最后一次选择。
+                    late_marker, late_radio = marker(key, 47, 24), click(0)
+                    self.assertEqual(await deliver(click(1)), first_preview)
+                    self.assertEqual(await deliver(late_marker), skipped)
+                    self.assertEqual(await deliver(late_radio), skipped)
                     self.assertEqual(await deliver(echo), skipped)
-                    # 在单选控件的响应到达前又选回原值，两次请求的页面标识相同。
-                    self.assertEqual(await deliver(click(other[3], 3)), single)
-                    self.assertEqual(await deliver(click(other[3], 1)), other)
-                    self.assertEqual(await deliver(click(other[3], 0)), combined)
 
+                first, third, reset = click(1), click(3), click(0)
+                old_marker = marker(key, 16, 24)
                 for index in (1, 2):
                     result = await demo.process_api(handlers[selected._id], [None, index], state=state)
                     self.assertEqual(result["data"][2]["visible"], index == 1)
                     for old in (first, third, old_marker):
-                        with self.subTest(image=index, point=old[2].index):
+                        with self.subTest(image=index, request=old):
                             self.assertEqual(await deliver(old), skipped)
                     key = result["data"][4]
-                    current_marker = marker(key, 16, 24)
                     if index == 1:
-                        current = await deliver(click(key, 1))
+                        current = await deliver(click(1))
                         self.assertNotEqual(current[1]["path"], result["data"][1]["path"])
-                        await deliver(click(current[3], 0))
-                        self.assertEqual(await deliver(current_marker), current)
+                        await deliver(click(0))
+                        self.assertEqual(await deliver(marker(key, 16, 24)), current)
                         self.assertEqual(await deliver(reset), skipped)
                     else:
-                        self.assertEqual(await deliver(current_marker), skipped)
+                        self.assertEqual(await deliver(marker(key, 16, 24)), skipped)
 
                 # 新批次可以复用相同的图片、索引和参考点编号。
-                previous_key = (await submit(pairs[:1]))[3]
-                pending = click(previous_key, 1)
+                previous_key = (await submit(pairs[:1]))[2]
+                pending = click(1)
                 combined = await submit(pairs[:1])
-                key = combined[3]
+                key = combined[2]
                 with self.subTest(batch="repeated"):
                     self.assertEqual(await deliver(pending), skipped)
                     self.assertEqual(await deliver(marker(previous_key, 16, 24)), skipped)
-                current = click(key, 1)
-                active = marker(key, 16, 24)
-                single = await deliver(active)
+                single = await deliver(marker(key, 16, 24))
                 self.assertNotEqual(single[1]["path"], combined[1]["path"])
-                self.assertEqual(await deliver(click(single[3], 1)), skipped)
+                self.assertEqual(await deliver(echo), skipped)
 
+                current, active = click(1), marker(key, 16, 24)
                 uploader = next(c for c in demo.blocks.values() if isinstance(c, gr.File) and c.interactive)
                 await demo.process_api(handlers[uploader._id], [None], state=state)
                 self.assertEqual(await deliver(current), skipped)

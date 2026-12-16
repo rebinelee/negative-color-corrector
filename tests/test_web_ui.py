@@ -156,6 +156,15 @@ class WebPipelineTests(unittest.TestCase):
             with self.subTest(position=position):
                 self.assertEqual(_marker_at(size, points, position), expected)
 
+    def test_visible_connector_beats_another_points_click_padding(self):
+        from ui.processing import _marker_at, _mark_neutral_points
+
+        image = Image.new("RGB", (1600, 900))
+        points = ((0.1, 0.09), (0.1, 0.04))
+        _mark_neutral_points(image, points, selected=2)
+        self.assertEqual(image.getpixel((134, 62)), (255, 207, 64))
+        self.assertEqual(_marker_at(image.size, points, (134, 62)), 2)
+
     @unittest.skipUnless(find_spec("tifffile"), "需要 tifffile")
     def test_excess_references_skip_lut_allocation_but_keep_combined_result(self):
         import tifffile
