@@ -142,6 +142,40 @@ class WebPipelineTests(unittest.TestCase):
         self.assertEqual(pairs[0].points, ((0.25, 0.5), (0.5, 0.5), (0.75, 0.5)))
         self.assertEqual(len(pairs[0].point_luts), 3)
 
+    def test_marker_hits_follow_displaced_numbers_and_nearest_center(self):
+        from ui.processing import _marker_at
+
+        size = (1600, 900)
+        points = ((1.0, 0.0), (0.5, 0.5), (0.51, 0.5))
+        # 右上角的编号挪到了左下方。x=802 在点 3 的环线上，804 和 812 在两环间的空白处。
+        for position, expected in [
+            ((1599, 0), 1), ((1533, 66), 1), ((1566, 33), 1),
+            ((802, 450), 3), ((804, 450), 2), ((812, 450), 3), ((400, 200), None),
+            ((1600, 0), None), ((None, None), None), (None, None),
+        ]:
+            with self.subTest(position=position):
+                self.assertEqual(_marker_at(size, points, position), expected)
+
+    def test_visible_connector_beats_another_points_click_padding(self):
+        from ui.processing import _marker_at, _mark_neutral_points
+
+        image = Image.new("RGB", (1600, 900))
+        points = ((0.1, 0.09), (0.1, 0.04))
+        _mark_neutral_points(image, points, selected=2)
+        self.assertEqual(image.getpixel((134, 62)), (255, 207, 64))
+        self.assertEqual(_marker_at(image.size, points, (134, 62)), 2)
+
+    def test_visible_ring_beats_closer_reference_center(self):
+        from ui.processing import _marker_at, _mark_neutral_points
+
+        image = Image.new("RGB", (1600, 1000), "gray")
+        points = ((800 / 1599, 500 / 999), (824 / 1599, 500 / 999), (0.76, 0.6))
+        _mark_neutral_points(image, points, selected=1)
+        self.assertEqual(image.getpixel((813, 497)), (255, 207, 64))
+        self.assertEqual(_marker_at(image.size, points, (813, 497)), 1)
+        self.assertEqual(image.getpixel((810, 497)), (56, 245, 255))
+        self.assertEqual(_marker_at(image.size, points, (810, 497)), 2)
+
     @unittest.skipUnless(find_spec("tifffile"), "需要 tifffile")
     def test_excess_references_skip_lut_allocation_but_keep_combined_result(self):
         import tifffile

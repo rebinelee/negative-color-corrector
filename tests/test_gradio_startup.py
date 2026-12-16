@@ -5,7 +5,9 @@ import os
 import tempfile
 import unittest
 from importlib.util import find_spec
+from itertools import count
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 from urllib.request import ProxyHandler, build_opener
 
@@ -14,7 +16,7 @@ from PIL import Image
 
 from core.pipeline import PipelineOptions
 from ui.app import build_demo
-from ui.processing import PreviewPair, correct_files
+from ui.processing import PointPreviews, PreviewPair, correct_files
 
 
 @unittest.skipUnless(find_spec("gradio"), "未安装可选的 Gradio 依赖")
@@ -56,7 +58,7 @@ class GradioStartupTests(unittest.TestCase):
                                side_effect=lambda _: path.write_bytes(complete)) as wait:
                         result = await demo.process_api(event, inputs, state=state)
                     data = result["data"]
-                    self.assertIn("已选择 1" if button is files else "完成 1/1", data[7])
+                    self.assertIn("已选择 1" if button is files else "完成 1/1", data[8])
                     self.assertIsNotNone(data[1])
                     wait.assert_called_once()
 
@@ -101,12 +103,19 @@ class GradioStartupTests(unittest.TestCase):
             state = SessionState(demo)
             components = {getattr(c, "label", None): c for c in demo.blocks.values()}
             reference = components["中性灰参考点"]
+            before = components["原图预览"]
             selected = components["切换对比图片"]
             run = next(c for c in demo.blocks.values()
                        if isinstance(c, gr.Button) and c.value == "开始校色")
             deps = demo.config["dependencies"]
             handlers = {dep["targets"][0][0]: i for i, dep in enumerate(deps) if dep["targets"]}
-            point_event = handlers[reference._id]
+            radio_request = next(c for c in demo.blocks.values()
+                                 if getattr(c, "elem_id", None) == "reference-request")
+            point_event = handlers[radio_request._id]
+            self.assertNotIn(reference._id, handlers)  # 程序同步选中值不会再触发切换。
+            marker_event = handlers[before._id]
+            skipped = [gr.skip()] * 3
+            sequence = count(1)
             points = ((0.25, 0.5), (0.5, 0.5), (0.75, 0.5))
             pairs = []
             for n in (3, 2, 0):
@@ -118,54 +127,145 @@ class GradioStartupTests(unittest.TestCase):
                 event = handlers[run._id]
                 with patch("ui.app.correct_files", return_value=(batch, "ok")):
                     result = await demo.process_api(event, [None] * len(deps[event]["inputs"]), state=state)
-                return result["data"][1:3]
+                data = result["data"]
+                self.assertEqual(data[4]["value"], data[6])
+                return [*data[1:3], data[6]]
 
-            def click(index, point):
+            def click(point):
                 # 保留点击当时的完整请求，切图后不能用新图索引或新选项重建事件。
-                inputs = [index if i == selected._id else None for i in deps[point_event]["inputs"]]
                 value = state[reference._id].choices[point][1]
-                return inputs, gr.SelectData(reference, {"index": point, "value": value})
+                return point_event, [None, f"{value}:{next(sequence)}"], None
+
+            def marker(key, x, y):
+                return (marker_event, [None, f"{key}:{next(sequence)}"],
+                        gr.SelectData(before, {"index": [x, y], "value": None}))
 
             async def deliver(request):
-                inputs, event_data = request
-                result = await demo.process_api(point_event, inputs, state=state, event_data=event_data)
+                handler, inputs, event_data = request
+                result = await demo.process_api(handler, inputs, state=state, event_data=event_data)
                 return result["data"]
 
             async def check():
                 combined = await submit(pairs)
-                reset, first, third = click(0, 0), click(0, 1), click(0, 3)
-                single = await deliver(third)
-                for original, changed in zip(combined, single):
+                key = combined[2]
+                # 三次操作均在首次渲染完成前发出，最后一次是主动选回综合校色。
+                first, middle, reset = click(1), marker(key, 47, 24), click(0)
+                first_preview = await deliver(first)
+                single = await deliver(middle)
+                self.assertEqual(await deliver(reset), combined)
+                for original, changed in zip(combined[:2], single[:2]):
                     self.assertNotEqual(original["path"], changed["path"])
+                self.assertEqual(single[2], state[reference._id].choices[3][1])
                 with patch("ui.processing.read_rgb", side_effect=AssertionError("重复读取原图")):
-                    self.assertEqual(await deliver(reset), combined)
-                    self.assertEqual(await deliver(third), single)
+                    # 标注渲染时页面仍显示综合校色，重选它也应提交新的操作。
+                    pending, reselect = marker(key, 47, 24), click(0)
+                    self.assertEqual(await deliver(pending), single)
+                    self.assertEqual(await deliver(reselect), combined)
+                    self.assertEqual(await deliver(pending), skipped)
+                    # 点击第三个圆心、编号和连线，与单选控件的两张预览及选中值一致。
+                    for x, y in ((47, 24), (57, 12), (52, 18)):
+                        self.assertEqual(await deliver(marker(key, x, y)), single)
+                        self.assertEqual(await deliver(click(0)), combined)
+                    self.assertEqual(await deliver(marker(key, 1, 1)), skipped)
+                    # 两种操作共用顺序，迟到的请求不能覆盖最后一次选择。
+                    late_marker, late_radio = marker(key, 47, 24), click(0)
+                    self.assertEqual(await deliver(click(1)), first_preview)
+                    self.assertEqual(await deliver(late_marker), skipped)
+                    self.assertEqual(await deliver(late_radio), skipped)
 
+                first, third, reset = click(1), click(3), click(0)
+                old_marker = marker(key, 16, 24)
                 for index in (1, 2):
                     result = await demo.process_api(handlers[selected._id], [None, index], state=state)
                     self.assertEqual(result["data"][2]["visible"], index == 1)
-                    for old in (first, third):
-                        with self.subTest(image=index, point=old[1].index):
-                            self.assertEqual(await deliver(old), [gr.skip(), gr.skip()])
+                    for old in (first, third, old_marker):
+                        with self.subTest(image=index, request=old):
+                            self.assertEqual(await deliver(old), skipped)
+                    key = result["data"][4]
                     if index == 1:
-                        current = await deliver(click(1, 1))
+                        current = await deliver(click(1))
                         self.assertNotEqual(current[1]["path"], result["data"][1]["path"])
-                        self.assertEqual(await deliver(reset), [gr.skip(), gr.skip()])
+                        await deliver(click(0))
+                        self.assertEqual(await deliver(marker(key, 16, 24)), current)
+                        self.assertEqual(await deliver(reset), skipped)
+                    else:
+                        self.assertEqual(await deliver(marker(key, 16, 24)), skipped)
 
                 # 新批次可以复用相同的图片、索引和参考点编号。
-                await submit(pairs[:1])
-                pending = click(0, 1)
+                previous_key = (await submit(pairs[:1]))[2]
+                pending = click(1)
                 combined = await submit(pairs[:1])
+                key = combined[2]
                 with self.subTest(batch="repeated"):
-                    self.assertEqual(await deliver(pending), [gr.skip(), gr.skip()])
-                current = click(0, 1)
-                self.assertNotEqual((await deliver(current))[1]["path"], combined[1]["path"])
+                    self.assertEqual(await deliver(pending), skipped)
+                    self.assertEqual(await deliver(marker(previous_key, 16, 24)), skipped)
+                single = await deliver(marker(key, 16, 24))
+                self.assertNotEqual(single[1]["path"], combined[1]["path"])
 
+                current, active = click(1), marker(key, 16, 24)
                 uploader = next(c for c in demo.blocks.values() if isinstance(c, gr.File) and c.interactive)
                 await demo.process_api(handlers[uploader._id], [None], state=state)
-                self.assertEqual(await deliver(current), [gr.skip(), gr.skip()])
+                self.assertEqual(await deliver(current), skipped)
+                self.assertEqual(await deliver(active), skipped)
 
             asyncio.run(check())
+
+    @unittest.skipUnless(os.getenv("NCC_BROWSER_TESTS") == "1", "设 NCC_BROWSER_TESTS=1，需 Playwright 和 Chrome")
+    def test_reselect_combined_while_marker_is_rendering(self):
+        """重选已勾选的单选项不会产生 input，必须在浏览器中验证请求确实发出。"""
+        from playwright.sync_api import sync_playwright
+
+        started, release, restored = Event(), Event(), Event()
+        render = PointPreviews.render
+        history = []
+
+        def slow_render(previews, point=0):
+            history.append(point)
+            if point == 1:
+                started.set()
+                release.wait(10)
+            images = render(previews, point)
+            if point == 0 and started.is_set():
+                restored.set()
+            return images
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "GRADIO_ANALYTICS_ENABLED": "False", "GRADIO_TEMP_DIR": folder,
+            "NCC_CONFIG_PATH": str(Path(folder) / "config.json5"), "NO_PROXY": "localhost,127.0.0.1",
+        }), sync_playwright() as pw:
+            path = str(Path(folder) / "scan.png")
+            Image.new("RGB", (640, 400), "gray").save(path)
+            lut = np.zeros((256, 3), dtype=np.uint8)
+            pair = PreviewPair(path, path, ((0.5, 0.5), (0.75, 0.5)), (lut, lut), path)
+            demo = build_demo()
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            try:
+                _, url, _ = demo.launch(server_name="127.0.0.1", share=False,
+                                        prevent_thread_lock=True, quiet=True)
+                page = browser.new_page()
+                page.route("**/*", lambda route: route.continue_() if route.request.url.startswith(url)
+                           else route.abort())
+                page.goto(url)
+                with patch("ui.app.correct_files", return_value=([pair], "ok")), \
+                     patch.object(PointPreviews, "render", slow_render):
+                    page.get_by_role("button", name="开始校色").click()
+                    combined = page.get_by_text("综合校色", exact=True).first
+                    combined.wait_for()
+                    page.wait_for_function("document.querySelector('#compare img')?.naturalWidth === 640")
+                    with page.expect_response("**/queue/join*", timeout=5000):
+                        page.locator("#compare img").first.click()  # 参考点 1 在正中心
+                    self.assertTrue(started.wait(5))
+                    try:
+                        with page.expect_response("**/queue/join*", timeout=5000):
+                            combined.click()
+                    finally:
+                        release.set()
+                    self.assertTrue(restored.wait(5))
+                    self.assertEqual(history, [0, 1, 0])
+            finally:
+                release.set()
+                browser.close()
+                demo.close()
 
     def test_local_page_starts(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {

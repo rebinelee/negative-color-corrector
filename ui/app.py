@@ -36,9 +36,42 @@ _CSS = """
 .config-bar b { margin: 0 16px 0 4px; color: var(--color-accent); }
 .config-bar p { margin: 8px 0 0; line-height: 1.7; color: var(--body-text-color-subdued); }
 #workspace { gap: 20px; align-items: flex-start; }
+#reference-request { display: none !important; }
 #compare { gap: 12px; }
 #report textarea { line-height: 1.7; }
 footer { display: none !important; }
+"""
+
+# 重选当前项只触发 click，Gradio 4 的 Radio.select 又会回送程序更新。
+# 只转发原生单选按钮的点击，与标注共用序号。点击文字也会由 label 转发给按钮。
+_TRACK_REFERENCE = """
+() => {
+    const root = document.getElementById("workspace");
+    if (root.dataset.selectionSeq !== undefined) return [];
+    root.dataset.selectionSeq = 0;
+    root.addEventListener("click", event => {
+        if (!event.target.matches('#reference input[type="radio"]')) return;
+        root.dataset.radioChoice = event.target.value + ":" + ++root.dataset.selectionSeq;
+        document.getElementById("reference-request").click();
+    }, true);
+    return [];
+}
+"""
+
+_RADIO_CLICK = """
+(state) => {
+    const root = document.getElementById("workspace");
+    const choice = root.dataset.radioChoice;
+    delete root.dataset.radioChoice;
+    return [state, choice || ""];
+}
+"""
+
+_MARKER_CLICK = """
+(state, key) => {
+    const root = document.getElementById("workspace");
+    return [state, key + ":" + ++root.dataset.selectionSeq];
+}
 """
 
 
@@ -217,12 +250,16 @@ def build_demo():
                     choices = [(label, uuid4().hex) for label in labels]
                     targets = {key: (previews, i) for i, (_, key) in enumerate(choices)} if count > 1 else {}
                     return gr.Radio(
-                        label="中性灰参考点",
+                        label="中性灰参考点", elem_id="reference",
                         choices=choices, value=choices[0][1], interactive=True, visible=count > 1,
-                        info="黄色标记为当前参考点。单点预览只改变通道补偿，下载和报告始终使用综合结果。",
-                    ), targets
+                        info="点击原图上的圆环或编号切换预览，当前点显示为黄色。下载和报告始终使用综合结果。",
+                    ), targets, choices[0][1]
 
-                reference, _ = point_selector()
+                reference, _, _ = point_selector()
+                # 保留 DOM 按钮，原生点击通过它进入 Gradio 队列。
+                radio_request = gr.Button("切换参考点", elem_id="reference-request",
+                                          visible=True if style else "hidden")
+                preview_key = gr.Textbox(visible=False)
                 with gr.Row(elem_id="compare"):
                     image_kwargs = ({"buttons": ["fullscreen"]} if "buttons" in signature(gr.Image).parameters
                                     else {"show_download_button": False, "show_share_button": False})
@@ -259,11 +296,28 @@ def build_demo():
                 return (*previews.render(), *point_selector(previews))
             return (*_compare(results, index), *point_selector())
 
-        def select_point(targets, evt: gr.SelectData):
-            if not isinstance(evt.value, str) or evt.value not in targets:
-                return gr.skip(), gr.skip()
-            previews, point = targets[evt.value]
-            return previews.render(point)
+        def select_point(targets, request, evt: gr.SelectData = None):
+            key, _, sequence = (request or "").partition(":")
+            if key not in targets:
+                return (gr.skip(),) * 3
+            previews, point = targets[key]
+            try:
+                sequence = int(sequence)
+            except ValueError:
+                return (gr.skip(),) * 3
+            if sequence <= previews.last_selection:
+                return (gr.skip(),) * 3
+            if evt is not None:
+                point = previews.point_at(evt.index)
+                if point is None:
+                    return (gr.skip(),) * 3
+                key = next(value for value, (_, i) in targets.items() if i == point)
+            images = previews.render(point)
+            previews.last_selection = sequence
+            return (*images, key)
+
+        def select_radio(targets, request):
+            return select_point(targets, request)
 
         def submit(data, progress=gr.Progress()):
             try:
@@ -275,7 +329,7 @@ def build_demo():
                 results, status = [], f"无法开始校色。{exc}"
             outputs = [pair.target for pair in results]
             choices = [(Path(path).name, i) for i, path in enumerate(outputs)]
-            original, corrected, selector, targets = select_image(results, 0)
+            original, corrected, selector, targets, key = select_image(results, 0)
             if not results:
                 original = show_files(data[files])[1]
             if data[bundle] and len(outputs) > 1:
@@ -286,20 +340,26 @@ def build_demo():
             return (
                 results, original, corrected,
                 gr.Dropdown(choices=choices, value=0 if choices else None, visible=len(choices) > 1),
-                selector, targets,
+                selector, targets, key,
                 gr.File(value=outputs or None, visible=bool(outputs), interactive=False),
                 status, "", _config_summary(),
             )
 
-        results = [pairs, before, after, selected, reference, point_targets, downloads, report]
+        results = [pairs, before, after, selected, reference, point_targets, preview_key, downloads, report]
         demo.load(_config_summary, outputs=summary)
+        demo.load(None, js=_TRACK_REFERENCE, queue=False)
         source_type.input(uploader, inputs=source_type, outputs=files, queue=False)
         # 所有更新预览的操作按序执行，避免选点渲染期间被换成另一批结果。
         files.change(show_files, inputs=files, outputs=results, concurrency_id="compare")
-        selected.input(select_image, inputs=[pairs, selected], outputs=[before, after, reference, point_targets],
+        selected.input(select_image, inputs=[pairs, selected],
+                       outputs=[before, after, reference, point_targets, preview_key],
                        concurrency_id="compare", trigger_mode="always_last")
-        reference.select(select_point, inputs=point_targets, outputs=[before, after],
-                         concurrency_id="compare", trigger_mode="always_last")
+        point_outputs = [before, after, reference]
+        radio_request.click(select_radio, inputs=[point_targets, preview_key], outputs=point_outputs,
+                            js=_RADIO_CLICK, concurrency_id="compare",
+                            trigger_mode="multiple", show_progress="hidden")
+        before.select(select_point, inputs=[point_targets, preview_key], outputs=point_outputs, js=_MARKER_CLICK,
+                      concurrency_id="compare", trigger_mode="multiple", show_progress="hidden")
         run.click(submit, inputs={files, filename, bundle, *controls.values()},
                   outputs=[*results, controls["api_key"], summary], concurrency_id="compare")
         for name in ("provider", "api_base", "default_base", "model"):
