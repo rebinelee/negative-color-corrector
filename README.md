@@ -329,13 +329,9 @@ AI 模型判断以下维度：
 
 ![IMG181-2 室内便签墙，底片原图、人工校色与 VLM 综合校色对比](labeled_181_cn.jpg)
 
-观察画面中央的浅色便签。与人工校色相比，VLM 综合校色后的纸面黄调较淡。
-
 ### IMG182-2（户外街景）
 
 ![IMG182-2 户外街景，底片原图、人工校色与 VLM 综合校色对比](labeled_182_cn.jpg)
-
-观察建筑外墙和路面。人工校色后略偏粉，VLM 综合校色后偏蓝灰。
 
 ### 中性灰多点预览
 
@@ -347,8 +343,6 @@ AI 模型判断以下维度：
 | **参考点 1** | ![IMG181-2 室内便签墙，底片上高亮显示参考点 1](docs/reference-points/img181-2-point-1-scan.webp) | ![IMG181-2 室内便签墙，仅用参考点 1 的校色预览](docs/reference-points/img181-2-point-1-color.webp) | ![IMG182-2 户外街景，底片上高亮显示参考点 1](docs/reference-points/img182-2-point-1-scan.webp) | ![IMG182-2 户外街景，仅用参考点 1 的校色预览](docs/reference-points/img182-2-point-1-color.webp) |
 | **参考点 2** | ![IMG181-2 室内便签墙，底片上高亮显示参考点 2](docs/reference-points/img181-2-point-2-scan.webp) | ![IMG181-2 室内便签墙，仅用参考点 2 的校色预览](docs/reference-points/img181-2-point-2-color.webp) | ![IMG182-2 户外街景，底片上高亮显示参考点 2](docs/reference-points/img182-2-point-2-scan.webp) | ![IMG182-2 户外街景，仅用参考点 2 的校色预览](docs/reference-points/img182-2-point-2-color.webp) |
 | **参考点 3** | ![IMG181-2 室内便签墙，底片上高亮显示参考点 3](docs/reference-points/img181-2-point-3-scan.webp) | ![IMG181-2 室内便签墙，仅用参考点 3 的校色预览](docs/reference-points/img181-2-point-3-color.webp) | ![IMG182-2 户外街景，底片上高亮显示参考点 3](docs/reference-points/img182-2-point-3-scan.webp) | ![IMG182-2 户外街景，仅用参考点 3 的校色预览](docs/reference-points/img182-2-point-3-color.webp) |
-
-与各自的综合结果相比，室内便签墙的浅色便签在参考点 2 的预览中偏冷，在参考点 3 的预览中黄调更明显。户外街景选用路面上的参考点 1 时，建筑外墙和路面更偏蓝。
 
 在 Web UI 的「中性灰参考点」中切换编号即可查看单点预览，下载文件始终使用综合结果。
 
