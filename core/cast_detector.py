@@ -455,12 +455,20 @@ def _encode_image_bytes(
     return buf.getvalue()
 
 
-def _is_temperature_error(error) -> bool:
-    if isinstance(error, dict):
-        if error.get("param"):
-            return error["param"] == "temperature"
-        error = error.get("message", error.get("detail", ""))
-    return "temperature" in str(error).lower()
+def _is_temperature_error(error: object) -> bool:
+    """只检查错误定位和消息，忽略校验失败时 input 中回显的请求体。"""
+    if isinstance(error, str):
+        return "temperature" in error.lower()
+    if isinstance(error, list):
+        return any(_is_temperature_error(item) for item in error)
+    if not isinstance(error, dict):
+        return False
+    if error.get("param"):
+        return error["param"] == "temperature"
+    loc = error.get("loc")
+    if isinstance(loc, list) and loc and loc != ["body"]:
+        return loc in (["temperature"], ["body", "temperature"])
+    return any(_is_temperature_error(error.get(key)) for key in ("message", "msg", "detail"))
 
 
 def _temperature_rejected(resp: requests.Response) -> bool:

@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -40,10 +41,12 @@ class TemperatureTests(unittest.TestCase):
         for status, body in (
             (400, {"error": {"param": "temperature", "message": "Unsupported value"}}),
             (422, {"error": {"message": "Temperature must be the default"}}),
+            (422, {"detail": [{"loc": ["body", "temperature"], "msg": "Extra field"}]}),
+            (422, {"detail": [{"loc": ["body"], "msg": "Temperature must be the default"}]}),
         ):
             rejected = Mock(ok=False, status_code=status)
             rejected.json.return_value = body
-            with self.subTest(status=status), patch(
+            with self.subTest(status=status, body=body), patch(
                 "core.cast_detector.requests.post", side_effect=[rejected, _fake_response()]
             ) as post:
                 result = _call_vlm_api("https://openrouter.ai/api/v1", "test-key",
@@ -55,6 +58,23 @@ class TemperatureTests(unittest.TestCase):
                 self.assertEqual(first.kwargs, {
                     **retry.kwargs, "json": {**retry.kwargs["json"], "temperature": 0.1}
                 })
+
+    def test_echoed_input_does_not_trigger_temperature_retry(self):
+        validation = {"detail": [{
+            "loc": ["body", "model"], "msg": "Field required",
+            "input": {"temperature": 0.1, "messages": []},
+        }]}
+        wrapped = {"error": {"message": "Provider returned error",
+                             "metadata": {"raw": json.dumps(validation)}}}
+        for status, body in ((422, validation), (400, wrapped)):
+            rejected = Mock(ok=False, status_code=status, text="Invalid request")
+            rejected.json.return_value = body
+            with self.subTest(status=status), patch(
+                "core.cast_detector.requests.post", return_value=rejected
+            ) as post:
+                with self.assertRaisesRegex(RuntimeError, str(status)):
+                    _call_vlm_api("https://openrouter.ai/api/v1", "", "model", "prompt", "image")
+                post.assert_called_once()
 
     @patch("core.cast_detector.requests.post")
     def test_no_temperature_retry_for_unrelated_errors(self, post):
