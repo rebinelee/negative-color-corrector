@@ -7,6 +7,7 @@ import unittest
 from importlib.util import find_spec
 from itertools import count
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 from urllib.request import ProxyHandler, build_opener
 
@@ -15,7 +16,7 @@ from PIL import Image
 
 from core.pipeline import PipelineOptions
 from ui.app import build_demo
-from ui.processing import PreviewPair, correct_files
+from ui.processing import PointPreviews, PreviewPair, correct_files
 
 
 @unittest.skipUnless(find_spec("gradio"), "未安装可选的 Gradio 依赖")
@@ -108,7 +109,10 @@ class GradioStartupTests(unittest.TestCase):
                        if isinstance(c, gr.Button) and c.value == "开始校色")
             deps = demo.config["dependencies"]
             handlers = {dep["targets"][0][0]: i for i, dep in enumerate(deps) if dep["targets"]}
-            point_event = handlers[reference._id]
+            radio_request = next(c for c in demo.blocks.values()
+                                 if getattr(c, "elem_id", None) == "reference-request")
+            point_event = handlers[radio_request._id]
+            self.assertNotIn(reference._id, handlers)  # 程序同步选中值不会再触发切换。
             marker_event = handlers[before._id]
             skipped = [gr.skip()] * 3
             sequence = count(1)
@@ -152,21 +156,22 @@ class GradioStartupTests(unittest.TestCase):
                 for original, changed in zip(combined[:2], single[:2]):
                     self.assertNotEqual(original["path"], changed["path"])
                 self.assertEqual(single[2], state[reference._id].choices[3][1])
-                echo = point_event, [None, ""], None
                 with patch("ui.processing.read_rgb", side_effect=AssertionError("重复读取原图")):
+                    # 标注渲染时页面仍显示综合校色，重选它也应提交新的操作。
+                    pending, reselect = marker(key, 47, 24), click(0)
+                    self.assertEqual(await deliver(pending), single)
+                    self.assertEqual(await deliver(reselect), combined)
+                    self.assertEqual(await deliver(pending), skipped)
                     # 点击第三个圆心、编号和连线，与单选控件的两张预览及选中值一致。
                     for x, y in ((47, 24), (57, 12), (52, 18)):
                         self.assertEqual(await deliver(marker(key, x, y)), single)
-                        # Gradio 4 会回送刚才同步的单选值，不应再次渲染。
-                        self.assertEqual(await deliver(echo), skipped)
                         self.assertEqual(await deliver(click(0)), combined)
                     self.assertEqual(await deliver(marker(key, 1, 1)), skipped)
-                    # 两种操作共用顺序，迟到的请求和程序回送都不能覆盖最后一次选择。
+                    # 两种操作共用顺序，迟到的请求不能覆盖最后一次选择。
                     late_marker, late_radio = marker(key, 47, 24), click(0)
                     self.assertEqual(await deliver(click(1)), first_preview)
                     self.assertEqual(await deliver(late_marker), skipped)
                     self.assertEqual(await deliver(late_radio), skipped)
-                    self.assertEqual(await deliver(echo), skipped)
 
                 first, third, reset = click(1), click(3), click(0)
                 old_marker = marker(key, 16, 24)
@@ -196,7 +201,6 @@ class GradioStartupTests(unittest.TestCase):
                     self.assertEqual(await deliver(marker(previous_key, 16, 24)), skipped)
                 single = await deliver(marker(key, 16, 24))
                 self.assertNotEqual(single[1]["path"], combined[1]["path"])
-                self.assertEqual(await deliver(echo), skipped)
 
                 current, active = click(1), marker(key, 16, 24)
                 uploader = next(c for c in demo.blocks.values() if isinstance(c, gr.File) and c.interactive)
@@ -205,6 +209,63 @@ class GradioStartupTests(unittest.TestCase):
                 self.assertEqual(await deliver(active), skipped)
 
             asyncio.run(check())
+
+    @unittest.skipUnless(os.getenv("NCC_BROWSER_TESTS") == "1", "设 NCC_BROWSER_TESTS=1，需 Playwright 和 Chrome")
+    def test_reselect_combined_while_marker_is_rendering(self):
+        """重选已勾选的单选项不会产生 input，必须在浏览器中验证请求确实发出。"""
+        from playwright.sync_api import sync_playwright
+
+        started, release, restored = Event(), Event(), Event()
+        render = PointPreviews.render
+        history = []
+
+        def slow_render(previews, point=0):
+            history.append(point)
+            if point == 1:
+                started.set()
+                release.wait(10)
+            images = render(previews, point)
+            if point == 0 and started.is_set():
+                restored.set()
+            return images
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "GRADIO_ANALYTICS_ENABLED": "False", "GRADIO_TEMP_DIR": folder,
+            "NCC_CONFIG_PATH": str(Path(folder) / "config.json5"), "NO_PROXY": "localhost,127.0.0.1",
+        }), sync_playwright() as pw:
+            path = str(Path(folder) / "scan.png")
+            Image.new("RGB", (640, 400), "gray").save(path)
+            lut = np.zeros((256, 3), dtype=np.uint8)
+            pair = PreviewPair(path, path, ((0.5, 0.5), (0.75, 0.5)), (lut, lut), path)
+            demo = build_demo()
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            try:
+                _, url, _ = demo.launch(server_name="127.0.0.1", share=False,
+                                        prevent_thread_lock=True, quiet=True)
+                page = browser.new_page()
+                page.route("**/*", lambda route: route.continue_() if route.request.url.startswith(url)
+                           else route.abort())
+                page.goto(url)
+                with patch("ui.app.correct_files", return_value=([pair], "ok")), \
+                     patch.object(PointPreviews, "render", slow_render):
+                    page.get_by_role("button", name="开始校色").click()
+                    combined = page.get_by_text("综合校色", exact=True).first
+                    combined.wait_for()
+                    page.wait_for_function("document.querySelector('#compare img')?.naturalWidth === 640")
+                    with page.expect_response("**/queue/join*", timeout=5000):
+                        page.locator("#compare img").first.click()  # 参考点 1 在正中心
+                    self.assertTrue(started.wait(5))
+                    try:
+                        with page.expect_response("**/queue/join*", timeout=5000):
+                            combined.click()
+                    finally:
+                        release.set()
+                    self.assertTrue(restored.wait(5))
+                    self.assertEqual(history, [0, 1, 0])
+            finally:
+                release.set()
+                browser.close()
+                demo.close()
 
     def test_local_page_starts(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {

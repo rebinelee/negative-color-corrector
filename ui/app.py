@@ -36,22 +36,23 @@ _CSS = """
 .config-bar b { margin: 0 16px 0 4px; color: var(--color-accent); }
 .config-bar p { margin: 8px 0 0; line-height: 1.7; color: var(--body-text-color-subdued); }
 #workspace { gap: 20px; align-items: flex-start; }
+#reference-request { display: none !important; }
 #compare { gap: 12px; }
 #report textarea { line-height: 1.7; }
 footer { display: none !important; }
 """
 
-# Gradio 4 的 Radio.select 会回送程序设置的选项。只有原生 input 事件代表用户操作。
-# 两种选点共用页面序号，即使请求乱序到达，较早的操作也不能覆盖新预览。
+# 重选当前项只触发 click，Gradio 4 的 Radio.select 又会回送程序更新。
+# 只转发原生单选按钮的点击，与标注共用序号。点击文字也会由 label 转发给按钮。
 _TRACK_REFERENCE = """
 () => {
     const root = document.getElementById("workspace");
     if (root.dataset.selectionSeq !== undefined) return [];
     root.dataset.selectionSeq = 0;
-    root.addEventListener("input", event => {
-        if (event.target.matches('#reference input[type="radio"]')) {
-            root.dataset.radioChoice = event.target.value + ":" + ++root.dataset.selectionSeq;
-        }
+    root.addEventListener("click", event => {
+        if (!event.target.matches('#reference input[type="radio"]')) return;
+        root.dataset.radioChoice = event.target.value + ":" + ++root.dataset.selectionSeq;
+        document.getElementById("reference-request").click();
     }, true);
     return [];
 }
@@ -255,6 +256,9 @@ def build_demo():
                     ), targets, choices[0][1]
 
                 reference, _, _ = point_selector()
+                # 保留 DOM 按钮，原生点击通过它进入 Gradio 队列。
+                radio_request = gr.Button("切换参考点", elem_id="reference-request",
+                                          visible=True if style else "hidden")
                 preview_key = gr.Textbox(visible=False)
                 with gr.Row(elem_id="compare"):
                     image_kwargs = ({"buttons": ["fullscreen"]} if "buttons" in signature(gr.Image).parameters
@@ -351,8 +355,9 @@ def build_demo():
                        outputs=[before, after, reference, point_targets, preview_key],
                        concurrency_id="compare", trigger_mode="always_last")
         point_outputs = [before, after, reference]
-        reference.select(select_radio, inputs=[point_targets, preview_key], outputs=point_outputs,
-                         js=_RADIO_CLICK, concurrency_id="compare", trigger_mode="multiple", show_progress="hidden")
+        radio_request.click(select_radio, inputs=[point_targets, preview_key], outputs=point_outputs,
+                            js=_RADIO_CLICK, concurrency_id="compare",
+                            trigger_mode="multiple", show_progress="hidden")
         before.select(select_point, inputs=[point_targets, preview_key], outputs=point_outputs, js=_MARKER_CLICK,
                       concurrency_id="compare", trigger_mode="multiple", show_progress="hidden")
         run.click(submit, inputs={files, filename, bundle, *controls.values()},
