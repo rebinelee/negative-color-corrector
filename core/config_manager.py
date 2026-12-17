@@ -59,11 +59,24 @@ class ProvidersConfig:
 
 
 @dataclass
+class DebugConfig:
+    enabled: bool = False
+    reference_weighting: str = "both"
+
+    def __post_init__(self):
+        if not isinstance(self.enabled, bool):
+            raise ValueError("debug.enabled 必须是 true 或 false")
+        if self.reference_weighting not in ("equal", "weighted", "both"):
+            raise ValueError("debug.reference_weighting 必须是 equal、weighted 或 both")
+
+
+@dataclass
 class AppConfig:
     """完整应用配置"""
     providers: ProvidersConfig = field(default_factory=ProvidersConfig)
     detector: DetectorConfig = field(default_factory=DetectorConfig)
     correction: CorrectionConfig = field(default_factory=CorrectionConfig)
+    debug: DebugConfig = field(default_factory=DebugConfig)
 
 
 # ─── 环境变量解析 ─────────────────────────────────────────
@@ -257,6 +270,12 @@ DEFAULT_CONFIG_CONTENT = """// ~/.negative-corrector/config.json5
     // 色阶裁剪百分位: 0.1 ~ 0.5
     levels_percentile: 0.2,
   },
+
+  // ─── 中性灰参考点对照测试 ───
+  debug: {
+    enabled: false, // 开启后每张原图附带一份 .log 文件，关闭时等权校色并沿用原名
+    reference_weighting: "both", // equal 等权、weighted 加权、both 同时导出
+  },
 }
 """
 
@@ -413,14 +432,19 @@ class ConfigManager:
     def _build_config(self, data: dict) -> AppConfig:
         """从 dict 构建 AppConfig"""
 
-        for section in ("providers", "detector", "correction"):
+        for section in ("providers", "detector", "correction", "debug"):
             if section in data and not isinstance(data[section], dict):
                 raise ValueError(f"config.json5 中的 {section} 必须是对象")
         providers_data = data.get("providers", {})
         detector_data = data.get("detector", {})
         correction_data = data.get("correction", {})
+        debug_data = data.get("debug", {})
 
         return AppConfig(
+            debug=DebugConfig(
+                enabled=debug_data.get("enabled", False),
+                reference_weighting=debug_data.get("reference_weighting", "both"),
+            ),
             providers=ProvidersConfig(
                 openrouter_api_key=str(
                     providers_data.get("openrouter_api_key",

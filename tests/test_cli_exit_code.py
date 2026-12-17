@@ -1,5 +1,6 @@
 """从命令行调用，验证脚本实际收到的退出码。"""
 
+import json
 import os
 import subprocess
 import sys
@@ -33,6 +34,49 @@ class CliExitCodeTests(unittest.TestCase):
         result = self.cli("good.png")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.output.is_file())
+        self.assertFalse(list(self.output.parent.glob("*.log")))
+
+    def test_debug_logs_decode_failure_and_keeps_each_retry(self):
+        for suffix in ("", "_2"):
+            result = self.cli("bad.png", "good.png", "--debug", "both")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            for stem, last in (("bad", "failure"), ("good", "complete")):
+                log = self.output.parent / f"{stem}{suffix}_debug_both.log"
+                entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(entries[0]["source"], stem + ".png")
+                self.assertEqual(entries[0]["entry"], "cli")
+                self.assertEqual(entries[-1]["event"], last)
+                if last == "failure":
+                    self.assertIn("Traceback", entries[-1]["traceback"])
+                else:
+                    self.assertEqual([e["mode"] for e in entries if e["event"] == "result"],
+                                     ["equal", "weighted"])
+                    self.assertEqual(sum(e["event"] == "saved" for e in entries), 2)
+
+    def test_debug_naming_from_json_and_explicit_cli_override(self):
+        self.config.write_text("""{
+            detector: {mode: 'heuristic', provider: 'ollama'},
+            debug: {enabled: true, reference_weighting: 'weighted'},
+        }""", encoding="utf-8")
+        for options, expected in [
+            ([], ["good_debug_weighted.png"]),
+            (["--debug", "both"], ["good_2_debug_equal.png", "good_2_debug_weighted.png"]),
+            (["--debug", "equal", "--filename", "test.1.PNG"], ["test.1_debug_equal.PNG"]),
+            (["--debug", "off"], ["good.png"]),
+        ]:
+            result = self.cli("good.png", *options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for filename in expected:
+                self.assertTrue((self.output.parent / filename).exists(), result.stdout)
+
+    def test_explicit_debug_output_does_not_overwrite_target(self):
+        path = self.root / "custom.png"
+        path.write_bytes(b"preserve")
+        result = self.cli("good.png", "--debug", "both", "-o", str(path))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(path.read_bytes(), b"preserve")
+        for mode in ("equal", "weighted"):
+            self.assertTrue((self.root / f"custom_debug_{mode}.png").exists())
 
     def test_save_failure(self):
         result = self.cli("good.png", "-o", "missing/result.png")

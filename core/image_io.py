@@ -6,6 +6,8 @@ from pathlib import Path, PureWindowsPath
 import numpy as np
 from PIL import Image
 
+from .debug_log import event, record_input
+
 BATCH_LIMIT = 40
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tiff", ".tif", ".bmp", ".webp"}
 
@@ -118,6 +120,7 @@ def read_rgb(path: str) -> np.ndarray:
 def load_image_with_dtype(path: str) -> tuple[np.ndarray, np.dtype]:
     """同时返回引擎输入和原始 RGB 类型，区分 8 位转浮点与原生浮点。"""
     pixels = read_rgb(path)
+    record_input(pixels)
     image = pixels.astype(np.float32) if pixels.dtype == np.uint8 else pixels
     return image, pixels.dtype
 
@@ -130,6 +133,7 @@ def load_image(path: str) -> np.ndarray:
 def save_image(path: str, pixels: np.ndarray) -> None:
     """按扩展名保存引擎输出，防止 16 位数据被截断或写入错误格式。"""
     target = Path(path)
+    event("saving", filename=target.name, dtype=str(pixels.dtype), shape=pixels.shape)
     if pixels.dtype == np.uint16:
         if target.suffix.lower() in (".tif", ".tiff"):
             import tifffile
@@ -141,6 +145,24 @@ def save_image(path: str, pixels: np.ndarray) -> None:
             raise ValueError("保留 16 位色深需要使用 .tif、.tiff 或 .png 扩展名")
     else:
         Image.fromarray(pixels).save(target)
+    event("saved", filename=target.name)
+
+
+def output_paths(path: Path, debug_mode: str, *, unique: bool = False) -> dict[str, Path]:
+    """调试导出使用同一组编号，避免重测或同名输入覆盖已有对照。"""
+    modes = ("equal", "weighted") if debug_mode == "both" else (debug_mode,)
+    index = 1
+    while True:
+        stem = path.stem if index == 1 else f"{path.stem}_{index}"
+        targets = {
+            mode: path.with_name(stem + (f"_debug_{mode}" if mode != "off" else "") + path.suffix)
+            for mode in modes
+        }
+        if debug_mode != "off":
+            targets["log"] = path.with_name(f"{stem}_debug_{debug_mode}.log")
+        if (not unique and debug_mode == "off") or not any(p.exists() for p in targets.values()):
+            return targets
+        index += 1
 
 
 def normalize_output_filename(output_filename: str, input_path: str) -> str:

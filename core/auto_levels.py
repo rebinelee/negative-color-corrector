@@ -31,8 +31,9 @@ def auto_levels(
     return apply_levels(image, level_bounds(image, percentile), max_val)
 
 
-def level_bounds(image: np.ndarray, percentile: float) -> tuple:
-    """计算每通道的黑白场，供综合校色和单点预览共用。"""
+def level_bounds(image: np.ndarray, percentile: float, *,
+                 scales=None, max_val: float = 255.0) -> tuple:
+    """计算每通道的黑白场。指定 scales 时，输入为补偿前的图像。"""
     h, w = image.shape[:2]
     total_pixels = h * w
     bounds = []
@@ -48,6 +49,9 @@ def level_bounds(image: np.ndarray, percentile: float) -> tuple:
 
         lo = sorted_vals[lo_idx]
         hi = sorted_vals[hi_idx]
+        if scales is not None:
+            # 正比例缩放和裁剪保持像素顺序，只需变换百分位上的两个值。
+            lo, hi = np.clip(np.array([lo, hi]) * scales[c], 0, max_val)
 
         # 防止除零
         if hi - lo < 1:

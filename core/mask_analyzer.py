@@ -9,10 +9,11 @@
   C  → 全局灰世界假设（最终 fallback）
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import base64
 import json
 import numpy as np
+from .debug_log import diagnostic, event
 from typing import Optional
 
 from .cache import (
@@ -28,6 +29,8 @@ from .cache import (
 # 材质与位置，却能把缓存体积降到 4096/quality92 的数分之一。
 PREVIEW_MAX_EDGE = 2048
 PREVIEW_JPEG_QUALITY = 90
+# 相对误差达到 3% 时，窗口的权重减半。平坦区域的质量系数最高为 1。
+SAMPLE_ERROR_HALF_WEIGHT = 0.03
 
 
 @dataclass
@@ -44,6 +47,10 @@ class MaskResult:
     detail: str = ""
     neutral_points: tuple[tuple[float, float], ...] = ()
     point_scales: tuple[tuple[float, float, float], ...] = ()
+    point_confidences: tuple[Optional[float], ...] = ()
+    point_weights: tuple[float, ...] = ()
+    level_scales: Optional[tuple[float, float, float]] = None
+    weighted_variant: Optional["MaskResult"] = field(default=None, repr=False)
 
 
 def analyze_mask(image: np.ndarray, vlm_config: Optional[dict] = None) -> MaskResult:
@@ -59,7 +66,7 @@ def analyze_mask(image: np.ndarray, vlm_config: Optional[dict] = None) -> MaskRe
         vlm_result = _vlm_find_neutral_gray(image, vlm_config)
         if vlm_result is not None:
             return vlm_result
-        print("[MaskAnalyzer] VLM 无有效中性灰，回退到边缘片基")
+        diagnostic("[MaskAnalyzer] VLM 无有效中性灰，回退到边缘片基")
 
     # ── 策略 B: 片基边缘采样（四条边择最均匀者） ──
     edge_result = _find_edge_reference(image)
@@ -137,6 +144,26 @@ def _find_edge_reference(image: np.ndarray) -> Optional[tuple[str, np.ndarray]]:
     return side, mean
 
 
+def _region_confidence(value) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    try:
+        score = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return score if 0.0 <= score <= 1.0 else None
+
+
+def _reference_weights(confidences, errors):
+    """缺失值用有效置信度均值补齐。全零时仅比较窗口质量。"""
+    known = [c for c in confidences if c is not None]
+    confidence = sum(known) / len(known) if known else 0.8
+    quality = 1.0 / (1.0 + np.asarray(errors) / SAMPLE_ERROR_HALF_WEIGHT)
+    scores = [confidence if c is None else c for c in confidences]
+    weights = quality * scores if confidence > 0 else quality
+    return confidence, weights / weights.sum()
+
+
 def _vlm_find_neutral_gray(image: np.ndarray, vlm_config: dict) -> Optional[MaskResult]:
     """用 VLM 识别图中可能的中性灰区域，采样其 RGB 作为参考点。
 
@@ -171,8 +198,9 @@ The program will sample at least a 3x3 neighborhood around each center from
 the original-resolution image, so do not use a boundary, highlight, or tiny
 detail as the center.
 
-For each region, describe its material and approximate location so the
-selection can be audited. Respond in JSON only:
+For each region, describe its material and approximate location. Give a
+confidence from 0 to 1 that the material is neutral in the original scene
+(1 = most certain), independent of how bright it is. Respond in JSON only:
 {"regions": [{"description": "...", "location": "...",
 "center": [x, y], "confidence": 0.0}]}
 
@@ -196,7 +224,7 @@ Return 1-3 credible regions. Return {"regions": []} only when no credible
                 load_preprocessed_jpeg(photo_key) if use_cache else None
             )
             if cached_jpeg is not None:
-                print("[MaskAnalyzer] 命中预处理缓存")
+                diagnostic("[MaskAnalyzer] 命中预处理缓存")
 
         if cached_jpeg is not None:
             img_b64 = base64.b64encode(cached_jpeg).decode("utf-8")
@@ -211,7 +239,7 @@ Return 1-3 credible regions. Return {"regions": []} only when no credible
             if use_cache:
                 stored = store_preprocessed_jpeg(photo_key, jpeg_bytes)
                 if stored:
-                    print("[MaskAnalyzer] 已写入预处理缓存")
+                    diagnostic("[MaskAnalyzer] 已写入预处理缓存")
 
         data = _request_vlm_json(
             api_base=vlm_config.get("api_base", ""),
@@ -223,17 +251,21 @@ Return 1-3 credible regions. Return {"regions": []} only when no credible
             reasoning_effort=vlm_config.get("reasoning_effort", "auto"),
         )
         regions = data.get("regions", [])
+        event("regions", regions=regions, error_half_weight=SAMPLE_ERROR_HALF_WEIGHT)
         if not regions:
-            print("[MaskAnalyzer] VLM 中性灰检测未返回有效区域")
+            diagnostic("[MaskAnalyzer] VLM 中性灰检测未返回有效区域")
             return None
 
         samples = []
+        errors = []
         valid_regions = []
-        for region in regions:
+        for index, region in enumerate(regions, 1):
             if not isinstance(region, dict):
+                event("rejected", region=index, reason="无效区域")
                 continue
             center = region.get("center")
             if not isinstance(center, list) or len(center) != 2:
+                event("rejected", region=index, reason="缺少有效中心坐标")
                 continue
             sample_res = _sample_neighborhood_adaptive(
                 image, center,
@@ -241,29 +273,51 @@ Return 1-3 credible regions. Return {"regions": []} only when no credible
                 side_max=vlm_config.get("sample_side_max", 11),
             )
             if sample_res is not None:
-                sample, chosen_r = sample_res
+                sample, chosen_r, error = sample_res
                 samples.append(sample)
+                errors.append(error)
                 valid_regions.append(region)
-                print(f"[MaskAnalyzer] VLM中性灰窗口 radius={chosen_r} (side={2*chosen_r+1})")
+                event("sample", region=index, point=len(samples), center=center,
+                      side=2 * chosen_r + 1, rgb=sample.tolist(), error=error,
+                      confidence=_region_confidence(region.get("confidence")))
+                diagnostic(f"[MaskAnalyzer] VLM中性灰窗口 radius={chosen_r} (side={2*chosen_r+1})")
+            else:
+                event("rejected", region=index, reason="坐标无效或采样窗口越界")
 
         if not samples:
-            print("[MaskAnalyzer] VLM 中性灰检测返回的区域缺少有效中心坐标")
+            diagnostic("[MaskAnalyzer] VLM 中性灰检测返回的区域缺少有效中心坐标")
             return None
 
-        mean_rgb = np.mean(samples, axis=0)
-
+        confidences = tuple(_region_confidence(r.get("confidence")) for r in valid_regions)
+        confidence, weights = _reference_weights(confidences, errors)
+        equal_rgb = np.mean(samples, axis=0)
+        mode = vlm_config.get("debug_mode", "off")
         descs = [r["description"] for r in valid_regions if isinstance(r.get("description"), str)]
-        detail = f"VLM中性灰: {', '.join(descs)} RGB=({mean_rgb[0]:.0f},{mean_rgb[1]:.0f},{mean_rgb[2]:.0f})"
-        print(f"[MaskAnalyzer] {detail}")
-        result = _compute_from_ref(image, mean_rgb, method="vlm_gray", confidence=0.8, detail=detail)
-        result.neutral_points = tuple(
-            (float(r["center"][0]), float(r["center"][1])) for r in valid_regions
-        )
-        result.point_scales = tuple(_reference_scales(sample) for sample in samples)
+        points = tuple((float(r["center"][0]), float(r["center"][1])) for r in valid_regions)
+        scales = tuple(_reference_scales(sample) for sample in samples)
+
+        def make_mask(rgb, point_weights):
+            detail = f"VLM中性灰: {', '.join(descs)} RGB=({rgb[0]:.0f},{rgb[1]:.0f},{rgb[2]:.0f})"
+            mask = _compute_from_ref(image, rgb, method="vlm_gray", confidence=confidence, detail=detail)
+            mask.neutral_points = points
+            mask.point_scales = scales
+            mask.point_confidences = confidences
+            mask.point_weights = tuple(map(float, point_weights))
+            return mask
+
+        result = make_mask(equal_rgb, [1 / len(samples)] * len(samples))
+        if mode in ("weighted", "both") and not np.all(weights == weights[0]):
+            rgb = np.average(samples, axis=0, weights=weights.astype(np.float32))
+            weighted = make_mask(rgb, weights)
+            weighted.level_scales = _reference_scales(equal_rgb)
+            if mode == "weighted":
+                return weighted
+            result.weighted_variant = weighted
         return result
 
     except Exception as e:
-        print(f"[MaskAnalyzer] VLM 中性灰检测失败: {e}")
+        event("mask_error", error_type=type(e).__name__, error=str(e))
+        diagnostic(f"[MaskAnalyzer] VLM 中性灰检测失败: {e}")
         return None
 
 
@@ -297,8 +351,10 @@ def _request_vlm_json(**kwargs) -> dict:
             return data
         except Exception as exc:
             last_error = exc
+            event("vlm_error", attempt=attempt + 1, retry=attempt == 0,
+                  error_type=type(exc).__name__, error=str(exc))
             if attempt == 0:
-                print(f"[MaskAnalyzer] VLM 响应无效，重试一次: {exc}")
+                diagnostic(f"[MaskAnalyzer] VLM 响应无效，重试一次: {exc}")
 
     raise last_error
 
@@ -329,6 +385,9 @@ def _prepare_vlm_preview(image: np.ndarray, vlm_config: dict) -> np.ndarray:
     from .channel_comp import apply_channel_compensation
     from .auto_levels import auto_levels
 
+    event("preview", method=algorithm_result.method, max_edge=PREVIEW_MAX_EDGE,
+          jpeg_quality=PREVIEW_JPEG_QUALITY,
+          scales=(algorithm_result.scale_r, algorithm_result.scale_g, algorithm_result.scale_b))
     preview = apply_channel_compensation(image, algorithm_result, max_val=max_val)
     preview = auto_levels(
         preview,
@@ -369,7 +428,7 @@ def _sample_neighborhood_adaptive(
     side_min: int = 3,
     side_max: int = 11,
     block: int = 2,
-) -> Optional[tuple[np.ndarray, int]]:
+) -> Optional[tuple[np.ndarray, int, float]]:
     """自适应采样：窗口边长限制在 [side_min, side_max]（只取奇数边长），
     在该范围内取"总误差(噪声+偏置)最小"的窗口均值。
 
@@ -377,7 +436,7 @@ def _sample_neighborhood_adaptive(
     偏置项  bias    = 跨块每通道均值相对离散度的三通道平均 （代表窗口内低频非均匀，防单通道近 0 爆炸）
     总误差  tot     = sqrt(rel_se² + bias²)
 
-    返回 (ref_rgb, 选中的半径 r)；全部候选越界时返回 None。
+    返回 (ref_rgb, 选中的半径 r, 总相对误差)；全部候选越界时返回 None。
     """
     if len(center) != 2:
         return None
@@ -426,10 +485,11 @@ def _sample_neighborhood_adaptive(
         mean_ref = float(np.mean(mean_rgb))
         rel_se = np.sqrt(2.0) * sigma / (mean_ref + 1e-9) / side
         tot = float(np.sqrt(rel_se ** 2 + bias ** 2))
+        event("window", center_px=(cx, cy), side=side, relative_noise=rel_se, bias=bias, error=tot)
 
         if best_tot is None or tot < best_tot:
             best_tot, best_r, best_mean = tot, r, mean_rgb
 
     if best_mean is None:
         return None
-    return best_mean, best_r
+    return best_mean, best_r, best_tot

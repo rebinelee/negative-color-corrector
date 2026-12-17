@@ -18,10 +18,13 @@
 import os
 import sys
 import argparse
+from pathlib import Path
 
 from core.cast_detector import REASONING_EFFORT_CHOICES
+from core.debug_log import debug_session
+from core.engine import DEBUG_MODES
 from core.image_io import (
-    BATCH_LIMIT, IMAGE_EXTENSIONS, load_image, save_image,
+    BATCH_LIMIT, IMAGE_EXTENSIONS, load_image, output_paths, save_image,
     normalize_output_filename as _normalize_output_filename,
 )
 from core.pipeline import PipelineOptions, build_correction_config
@@ -76,6 +79,8 @@ def main():
                         help="AI 反馈最大迭代次数")
     parser.add_argument("--threshold", type=float, default=None,
                         help="偏色容忍度")
+    parser.add_argument("--debug", choices=DEBUG_MODES, default=None,
+                        help="中性灰对照调试：off 关闭，equal 等权，weighted 加权，both 同时导出两版。开启时每张图保存一份日志")
     parser.add_argument("--no-cli", action="store_true",
                         help="启动 GUI 界面（而非 CLI 模式）")
     parser.add_argument("--gui", action="store_true",
@@ -166,6 +171,7 @@ def _run_cli(args) -> int:
         model=args.model,
         reasoning_effort=args.reasoning_effort,
         timeout=args.timeout,
+        debug_mode=args.debug,
     )
     try:
         config, warning = build_correction_config(ConfigManager(), options)
@@ -189,37 +195,33 @@ def _run_cli(args) -> int:
             if is_batch:
                 print(f"\n--- [{idx}/{total}] {os.path.basename(input_path)} ---")
 
-            print(f"[NCC] 加载: {input_path}")
-            img = load_image(input_path)
-            print(f"[NCC] 输入 dtype={img.dtype}, range=[{img.min()}, {img.max()}]")
+            base = Path(args.output or _default_output(input_path, args.output_filename))
+            targets = output_paths(base, config.debug_mode)
+            with debug_session(input_path, targets, config, warning, entry="cli"):
+                if "log" in targets:
+                    print(f"[NCC] 调试日志: {targets['log']}")
+                print(f"[NCC] 加载: {input_path}")
+                img = load_image(input_path)
+                print(f"[NCC] 输入 dtype={img.dtype}, range=[{img.min()}, {img.max()}]")
 
-            # 执行校色
-            engine = Engine(config)
-            result = engine.correct(img)
-
-            # 检测器降级警告
-            if result.detector_warning:
-                print(f"[NCC] 警告: {result.detector_warning}")
-
-            # 保存（保留原始位深）
-            output_path = args.output or _default_output(
-                input_path, args.output_filename)
-            save_image(output_path, result.image)
-
-            # 单图模式输出详细信息，批量模式只输出文件名
-            if is_batch:
-                print(f"  已保存 {os.path.basename(output_path)}")
-            else:
-                print(f"[NCC] 完成!")
-                print(f"     色罩分析: {result.mask_info.method} "
-                      f"(scale R={result.mask_info.scale_r:.3f}, "
-                      f"G={result.mask_info.scale_g:.3f}, "
-                      f"B={result.mask_info.scale_b:.3f})")
-                print(f"     暖调: {result.warm_style}")
-                print(f"     偏色检测迭代: {result.iterations} 次")
-                print(f"     最终偏色: {result.final_cast.cast_type} "
-                      f"(severity={result.final_cast.severity:.3f})")
-                print(f"[NCC] 已保存: {output_path}")
+                # 执行校色
+                engine = Engine(config)
+                outputs = engine.correct_outputs(img)
+                del img
+                for mode, result in outputs:
+                    if result.detector_warning:
+                        print(f"[NCC] 警告: {result.detector_warning}")
+                    save_image(targets[mode], result.image)
+                    if not is_batch:
+                        mask = result.mask_info
+                        print(f"     色罩分析: {mask.method} "
+                              f"(scale R={mask.scale_r:.3f}, G={mask.scale_g:.3f}, B={mask.scale_b:.3f})")
+                        print(f"     暖调: {result.warm_style}")
+                        print(f"     偏色检测迭代: {result.iterations} 次")
+                        print(f"     最终偏色: {result.final_cast.cast_type} "
+                              f"(severity={result.final_cast.severity:.3f})")
+                    print(f"[NCC] 已保存: {targets[mode]}")
+                    del result
 
         except Exception as e:
             failed += 1

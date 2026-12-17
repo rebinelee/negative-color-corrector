@@ -5,9 +5,10 @@
   反相 → 色罩分析 → 通道补偿 → 智能色阶 → 暖调控制 → AI检测(闭环)
 """
 
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import asdict, dataclass, field, replace
+from typing import Iterator, Optional
 import numpy as np
+from .debug_log import diagnostic, event, record_result
 from PIL import Image
 
 from .invert import invert
@@ -26,6 +27,7 @@ from .cache import (
 MAX_FEEDBACK_ITERATIONS = 10
 # VLM 约定返回 1–3 个点。仅限制预览查找表的分配，综合校色仍使用全部有效点。
 MAX_POINT_PREVIEWS = 3
+DEBUG_MODES = ("off", "equal", "weighted", "both")
 
 
 @dataclass
@@ -46,8 +48,11 @@ class CorrectionConfig:
     vlm_reasoning_effort: str = "auto"
     vlm_allow_keyless: bool = False
     vlm_timeout: int = 30
+    debug_mode: str = "off"
 
     def __post_init__(self):
+        if self.debug_mode not in DEBUG_MODES:
+            raise ValueError("Debug 模式必须是 off、equal、weighted 或 both")
         self.max_iterations = max(0, min(self.max_iterations, MAX_FEEDBACK_ITERATIONS))
 
 
@@ -94,8 +99,15 @@ class Engine:
             point_previews: 为 Web 单点预览生成从原始像素到 8 位的查找表
 
         返回:
-            CorrectionResult
+            CorrectionResult。both 时返回等权主结果，导出两版用 correct_outputs。
         """
+        return next(self.correct_outputs(image, point_previews=point_previews))[1]
+
+    def correct_outputs(
+        self, image: np.ndarray, *, point_previews: bool = False,
+    ) -> Iterator[tuple[str, CorrectionResult]]:
+        """逐个返回导出模式与结果。对照组共享选点、色阶和偏色反馈。"""
+        mode = self.config.debug_mode
         # 检测输入位深，保持在原始范围处理
         if image.dtype == np.uint16 or (image.dtype == np.float32 and image.max() > 255):
             max_val = 65535.0
@@ -117,18 +129,21 @@ class Engine:
             )
             cached_preprocessed_jpeg = load_preprocessed_jpeg(photo_key)
             if cached_preprocessed_jpeg is not None:
-                print("[Engine] 命中预处理缓存"
+                diagnostic("[Engine] 命中预处理缓存"
                       "（仅复用 VLM 预览；稍后仍反相用于最终全分辨率校色）")
 
+        event("preprocess", bit_depth=bit_depth, inverted=self.config.film_type == "negative",
+              vlm_enabled=use_vlm_mask, cache_enabled=cache_enabled(),
+              cache_key=photo_key, cache_hit=cached_preprocessed_jpeg is not None)
         img = image.astype(np.float32)
-        h, w = img.shape[:2]
+        del image
 
         # ── Step 1: 反相（仅负片） ──
         if self.config.film_type == "negative":
             img = invert(img, max_val=max_val)
-            print("[Engine] 反相完成")
+            diagnostic("[Engine] 反相完成")
         else:
-            print("[Engine] 正片模式，跳过反相")
+            diagnostic("[Engine] 正片模式，跳过反相")
 
         # ── Step 2: 色罩分析 ──
         vlm_cfg = None
@@ -143,21 +158,31 @@ class Engine:
                 "levels_percentile": self.config.levels_percentile,
                 "photo_key": photo_key,
                 "cached_preprocessed_jpeg": cached_preprocessed_jpeg,
+                "debug_mode": mode,
             }
         mask_info = analyze_mask(img, vlm_config=vlm_cfg)
-        print(f"[Engine] 色罩分析: {mask_info}")
+        diagnostic(f"[Engine] 色罩分析: {mask_info}")
+        comparison_input = img if mask_info.weighted_variant is not None else None
 
         # ── Step 3: 通道补偿 ──
+        # 固定等权参考的黑白场，否则逐通道拉伸会抵消加权产生的增益变化。
+        bounds = None
+        if mask_info.level_scales is not None:
+            bounds = level_bounds(img, self.config.levels_percentile,
+                                  scales=mask_info.level_scales, max_val=max_val)
         img = apply_channel_compensation(img, mask_info, max_val=max_val)
-        print(f"[Engine] 通道补偿完成: "
+        diagnostic(f"[Engine] 通道补偿完成: "
               f"R×{mask_info.scale_r:.3f} "
               f"G×{mask_info.scale_g:.3f} "
               f"B×{mask_info.scale_b:.3f}")
 
         # ── Step 4: 智能色阶 ──
-        bounds = level_bounds(img, self.config.levels_percentile)
+        if bounds is None:
+            bounds = level_bounds(img, self.config.levels_percentile)
+        event("levels", bounds_rgb=bounds, percentile=self.config.levels_percentile,
+              scales=mask_info.level_scales or (mask_info.scale_r, mask_info.scale_g, mask_info.scale_b))
         img = apply_levels(img, bounds, max_val)
-        print("[Engine] 智能色阶完成")
+        diagnostic("[Engine] 智能色阶完成")
 
         # ── Step 5: 暖调控制 ──
         if self.config.warmth_enabled:
@@ -165,10 +190,10 @@ class Engine:
                                strength=self.config.warmth_strength,
                                max_val=max_val)
             applied_warmth_style = self.config.warmth_style
-            print(f"[Engine] 暖调完成: {applied_warmth_style}")
+            diagnostic(f"[Engine] 暖调完成: {applied_warmth_style}")
         else:
             applied_warmth_style = "none"
-            print("[Engine] 暖调已禁用（warmth_enabled=false）")
+            diagnostic("[Engine] 暖调已禁用（warmth_enabled=false）")
 
         # ── Step 6: AI 偏色检测 + 修正（仅 -w none 以外时） ──
         img_out = img.copy()
@@ -176,11 +201,12 @@ class Engine:
 
         if self.config.warmth_style == "none":
             # none 模式跳过偏色修正：暖调不叠，校色引擎已足够中性
-            print("[Engine] warm_style=none，跳过偏色检测")
+            diagnostic("[Engine] warm_style=none，跳过偏色检测")
             final_cast = CastResult("ok", 0, 0, 1.0)
             iters = 0
         else:
             detector = self._get_detector()
+            event("detector", backend=detector.name(), warning=self._detector_warning)
             is_heuristic = detector.name() == "heuristic"
 
             try:
@@ -197,6 +223,8 @@ class Engine:
                     f"请检查 API Key、网络连接或模型名称是否正确"
                 ) from e
 
+        event("feedback", iterations=iters, adjustments_rgb=adjustments, warmth=applied_warmth_style,
+              shared=mode == "both")
         # 输出到原始位深
         if bit_depth == 16:
             output = np.clip(img_out, 0, 65535).astype(np.uint16)
@@ -207,7 +235,8 @@ class Engine:
         if point_previews and 1 < len(mask_info.point_scales) <= MAX_POINT_PREVIEWS:
             point_luts = self._point_luts(mask_info.point_scales, bounds, adjustments, bit_depth)
 
-        return CorrectionResult(
+        del img, img_out
+        result = CorrectionResult(
             image=output,
             mask_info=mask_info,
             iterations=iters,
@@ -217,6 +246,30 @@ class Engine:
             bit_depth=bit_depth,
             point_luts=point_luts,
         )
+        if mode != "both":
+            record_result(mode, result)
+            yield mode, result
+            return
+
+        variant = mask_info.weighted_variant
+        if variant is None:
+            diagnostic("[Engine] 无需差异加权，两版使用相同的校色结果")
+        record_result("equal", result)
+        yield "equal", result
+        if variant is None:
+            # 单点、等权重或本地回退时两版完全一致，不再请求模型。
+            record_result("weighted", result)
+            yield "weighted", result
+            return
+        diagnostic(f"[Engine] 加权色罩分析: {variant}")
+        compensated = apply_channel_compensation(comparison_input, variant, max_val=max_val)
+        del comparison_input
+        weighted = self._apply_postprocessing(compensated, bounds, adjustments, max_val)
+        del compensated
+        alternate = replace(result, mask_info=variant, image=weighted.astype(output.dtype))
+        del weighted, output, result
+        record_result("weighted", alternate)
+        yield "weighted", alternate
 
     def _point_luts(self, scales, bounds, adjustments, bit_depth):
         """固定综合结果的色阶、暖调及反馈，仅替换采样点的通道补偿。
@@ -229,15 +282,20 @@ class Engine:
             ramp = invert(ramp, max_val)
         ramp = np.repeat(ramp[:, None], 3, axis=1)[None, :, :]
         curves = np.concatenate([manual_compensation(ramp, *rgb, max_val=max_val) for rgb in scales])
-        curves = apply_levels(curves, bounds, max_val)
+        curves = self._apply_postprocessing(curves, bounds, adjustments, max_val)
+        if bit_depth == 16:
+            curves /= 256
+        return tuple(curves.astype(np.uint8))
+
+    def _apply_postprocessing(self, pixels, bounds, adjustments, max_val):
+        """把等权结果的色阶、暖调和反馈应用到另一组通道补偿。"""
+        curves = apply_levels(pixels, bounds, max_val)
         if self.config.warmth_enabled:
             curves = apply_warmth(curves, self.config.warmth_style,
                                   self.config.warmth_strength, max_val)
         for rgb in adjustments:
             curves = manual_compensation(curves, *rgb, max_val=max_val)
-        if bit_depth == 16:
-            curves /= 256
-        return tuple(curves.astype(np.uint8))
+        return curves
 
     def _heuristic_feedback(self, detector: CastDetector,
                             img_out: np.ndarray, max_val: float, adjustments: list):
@@ -252,10 +310,11 @@ class Engine:
             detect_input = np.clip(img_out / max_val * 255, 0, 255).astype(np.uint8)
             cast = detector.detect(detect_input)
             iters = i + 1
+            event("cast", iteration=iters, detection=asdict(cast))
 
             final_cast = cast
             if cast.cast_type == "ok" or cast.severity < self.config.cast_threshold:
-                print(f"[Engine] 偏色检测 OK (迭代 {i+1})")
+                diagnostic(f"[Engine] 偏色检测 OK (迭代 {i+1})")
                 break
 
             direction_pairs = {
@@ -267,7 +326,7 @@ class Engine:
                 "green": ["magenta"],
             }
             if prev_cast in direction_pairs.get(cast.cast_type, []):
-                print(f"[Engine] 方向翻转 ({prev_cast}→{cast.cast_type})，已收敛")
+                diagnostic(f"[Engine] 方向翻转 ({prev_cast}→{cast.cast_type})，已收敛")
                 break
             prev_cast = cast.cast_type
 
@@ -278,7 +337,7 @@ class Engine:
             accum_r *= adj_r
             accum_g *= adj_g
             accum_b *= adj_b
-            print(f"[Engine] 迭代 {i+1}: 检测到 {cast.cast_type} "
+            diagnostic(f"[Engine] 迭代 {i+1}: 检测到 {cast.cast_type} "
                   f"(severity={cast.severity:.3f}) "
                   f"累计调整 R={accum_r:.4f} G={accum_g:.4f} B={accum_b:.4f}")
 
@@ -290,17 +349,18 @@ class Engine:
         # 检测器需要 0-255 输入
         detect_input = np.clip(img_out / max_val * 255, 0, 255).astype(np.uint8)
         cast = detector.detect(detect_input)
+        event("cast", iteration=1, detection=asdict(cast))
 
         if cast.cast_type == "ok" or cast.severity < self.config.cast_threshold:
-            print(f"[Engine] VLM 偏色检测 OK (severity={cast.severity:.3f})")
+            diagnostic(f"[Engine] VLM 偏色检测 OK (severity={cast.severity:.3f})")
             if cast.detail:
-                print(f"[Engine] VLM detail: {cast.detail}")
+                diagnostic(f"[Engine] VLM detail: {cast.detail}")
             return img_out, cast
 
-        print(f"[Engine] VLM 检测到 {cast.cast_type} (severity={cast.severity:.3f})，"
+        diagnostic(f"[Engine] VLM 检测到 {cast.cast_type} (severity={cast.severity:.3f})，"
               f"一次性修正 {cast.severity*0.15:.1%}")
         if cast.detail:
-            print(f"[Engine] VLM detail: {cast.detail}")
+            diagnostic(f"[Engine] VLM detail: {cast.detail}")
 
         img_out, *rgb = self._adjust_img(img_out, cast, damping=1.0,
                                          scale=0.15, max_val=max_val)

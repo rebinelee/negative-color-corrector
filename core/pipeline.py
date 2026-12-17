@@ -25,6 +25,7 @@ class PipelineOptions:
     api_key: Optional[str] = field(default=None, repr=False)
     reasoning_effort: Optional[str] = None
     timeout: Optional[int] = None
+    debug_mode: Optional[str] = None
 
 
 def resolve_vlm(options: PipelineOptions, cfg: AppConfig, cfg_mgr: ConfigManager,
@@ -109,6 +110,7 @@ def build_correction_config(
         model, base, key = "", "", ""
 
     return CorrectionConfig(
+        debug_mode=use(options.debug_mode, cfg.debug.reference_weighting if cfg.debug.enabled else "off"),
         film_type=use(options.film_type, correction.film_type),
         warmth_style=use(options.warmth_style, correction.warmth_style),
         warmth_enabled=use(options.warmth_enabled, correction.warmth_enabled),

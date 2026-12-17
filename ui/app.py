@@ -130,6 +130,8 @@ def _config_summary() -> str:
         detail = (f"风格 {cfg.warmth_style}　·　最多迭代 {cfg.max_iterations} 次　·　"
                   f"偏色容忍度 {cfg.cast_threshold:g}　·　思考强度 {cfg.vlm_reasoning_effort}　·　"
                   f"模型请求超时 {cfg.vlm_timeout} 秒")
+        if cfg.debug_mode != "off":
+            summary += f"　/　Debug {cfg.debug_mode}"
         if warning:
             summary += f"　{warning}"
     except (OSError, ValueError, TypeError) as exc:
@@ -198,6 +200,11 @@ def _controls(gr):
         with gr.Row():
             choice("reasoning_effort", "思考强度", REASONING_EFFORT_CHOICES)
             number("timeout")
+    with gr.Accordion("Debug · 中性灰参考点", open=False):
+        choice("debug_mode", "参考点合并方式", [
+            ("关闭（等权，原文件名）", "off"),
+            ("等权", "equal"), ("加权", "weighted"), ("同时导出两版", "both"),
+        ], info="调试时每张原图附带一份 .log 日志，包含模型回答。两版共用选点、色阶和偏色反馈。")
     return controls
 
 
@@ -267,7 +274,7 @@ def build_demo():
                                       height=360, min_width=270, **image_kwargs)
                     after = gr.Image(label="校色预览", interactive=False, format="png",
                                      height=360, min_width=270, **image_kwargs)
-                downloads = gr.File(label="下载原位深结果", file_count="multiple", height=160,
+                downloads = gr.File(label="下载原位深结果与调试日志", file_count="multiple", height=160,
                                     interactive=False, visible=False)
                 report = gr.Textbox(
                     label="校色报告", lines=5, max_lines=14, interactive=False, elem_id="report",
@@ -320,10 +327,12 @@ def build_demo():
             return select_point(targets, request)
 
         def submit(data, progress=gr.Progress()):
+            debug_logs = []
             try:
                 options = _options({name: data[field] for name, field in controls.items()})
                 results, status = correct_files(
                     _images(data[files]), options, downloads.GRADIO_CACHE, data[filename], progress,
+                    debug_logs=debug_logs,
                 )
             except (OSError, ValueError) as exc:
                 results, status = [], f"无法开始校色。{exc}"
@@ -332,9 +341,10 @@ def build_demo():
             original, corrected, selector, targets, key = select_image(results, 0)
             if not results:
                 original = show_files(data[files])[1]
-            if data[bundle] and len(outputs) > 1:
+            outputs.extend(debug_logs)
+            if data[bundle] and results and len(outputs) > 1:
                 try:
-                    outputs.insert(0, package_outputs(outputs))
+                    outputs.insert(0, package_outputs(outputs, results[0].debug_mode))
                 except OSError:
                     status += "\nZIP 打包失败，请检查磁盘空间。仍可单独下载结果。"
             return (

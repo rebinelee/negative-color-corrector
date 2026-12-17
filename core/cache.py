@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
+from .debug_log import diagnostic
 
 
 CACHE_VERSION = "preprocess-v3"
@@ -129,7 +130,7 @@ def _cleanup_legacy() -> None:
         freed += size
 
     if removed:
-        print(f"[Cache] 已清理旧版缓存 {removed} 个文件"
+        diagnostic(f"[Cache] 已清理旧版缓存 {removed} 个文件"
               f"（{freed / 1048576:.1f} MB）")
 
 
@@ -164,7 +165,7 @@ def load_preprocessed_jpeg(photo_key: str) -> Optional[bytes]:
                 )
             return data
     except (sqlite3.Error, OSError) as exc:
-        print(f"[Cache] 读取缓存失败: {exc}")
+        diagnostic(f"[Cache] 读取缓存失败: {exc}")
         return None
 
 
@@ -195,10 +196,10 @@ def store_preprocessed_jpeg(photo_key: str, jpeg_bytes: bytes) -> bool:
                 # 因此这里不再需要额外 VACUUM。
 
         if pruned:
-            print(f"[Cache] 缓存超出容量上限，已淘汰 {pruned} 条最久未用记录")
+            diagnostic(f"[Cache] 缓存超出容量上限，已淘汰 {pruned} 条最久未用记录")
         return True
     except (sqlite3.Error, OSError) as exc:
-        print(f"[Cache] 写入缓存失败: {exc}")
+        diagnostic(f"[Cache] 写入缓存失败: {exc}")
         return False
 
 
