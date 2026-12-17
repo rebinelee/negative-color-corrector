@@ -432,7 +432,7 @@ def _sample_neighborhood_adaptive(
     """自适应采样：窗口边长限制在 [side_min, side_max]（只取奇数边长），
     在该范围内取"总误差(噪声+偏置)最小"的窗口均值。
 
-    噪声项  rel_se  = sqrt(2) * σ / mean_ref / side   （σ 为固定子块内 std，代表每像素噪声）
+    噪声项  rel_se  = sqrt(2) * σ / mean_ref / side   （σ 为各通道空间标准差的平均值）
     偏置项  bias    = 跨块每通道均值相对离散度的三通道平均 （代表窗口内低频非均匀，防单通道近 0 爆炸）
     总误差  tot     = sqrt(rel_se² + bias²)
 
@@ -464,23 +464,18 @@ def _sample_neighborhood_adaptive(
         window = image[y0:y1, x0:x1, :]
         mean_rgb = window.mean(axis=(0, 1))
 
-        # ── 噪声/偏置估计：小窗口(切不出多块)用整窗 std，偏置可忽略 ──
-        nh, nw = side // block, side // block
-        if nh < 2 or nw < 2:
-            sigma = float(window.std())
+        # 子块覆盖整窗时，仍按通道统计空间波动，避免把色差计入噪声。
+        if side <= block:
+            sigma = float(window.std(axis=(0, 1)).mean())
             bias = 0.0
         else:
-            blks = window[:nh * block, :nw * block, :].reshape(
-                nh, block, nw, block, 3)
-            std_blocks = blks.std(axis=(1, 3))          # (nh, nw)
-            sigma = float(std_blocks.mean())
-            mean_blocks = blks.mean(axis=(1, 3)).reshape(-1, 3)  # (nh*nw, 3)
-            ch_ref = mean_blocks.mean(axis=0)
-            chan_rel = [
-                float(np.std(mean_blocks[:, c])) / (abs(ch_ref[c]) + 1e-9)
-                for c in range(3)
-            ]
-            bias = float(np.mean(chan_rel))
+            # 步长为 1，覆盖末行和末列，3×3 窗口也能比较四个 2×2 子块。
+            # 最后两维为块内空间坐标，通道间差异不参与噪声估计。
+            blocks = np.lib.stride_tricks.sliding_window_view(window, (block, block), axis=(0, 1))
+            sigma = float(blocks.std(axis=(-2, -1)).mean())
+            block_means = blocks.mean(axis=(-2, -1))
+            ch_ref = block_means.mean(axis=(0, 1))
+            bias = float((block_means.std(axis=(0, 1)) / (np.abs(ch_ref) + 1e-9)).mean())
 
         mean_ref = float(np.mean(mean_rgb))
         rel_se = np.sqrt(2.0) * sigma / (mean_ref + 1e-9) / side
