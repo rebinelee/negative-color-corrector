@@ -29,6 +29,11 @@ venv/
 config.local.json5
 
 # Test images and output results
+_corrected/
+*_debug_equal.log
+*_debug_weighted.log
+*_debug_both.log
+.*_debug.lock
 test_*.jpg
 result_*.jpg
 compare_*.jpg

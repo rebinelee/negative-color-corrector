@@ -11,7 +11,7 @@ from core.cast_detector import REASONING_EFFORT_CHOICES
 from core.engine import MAX_FEEDBACK_ITERATIONS
 from core.image_io import BATCH_LIMIT, IMAGE_EXTENSIONS
 from core.pipeline import PipelineOptions, build_correction_config
-from ui.processing import PointPreviews, compare_previews, correct_files, package_outputs, preview
+from ui.processing import BatchDownloads, PointPreviews, compare_previews, correct_files, package_outputs, preview
 
 
 INHERIT = "__config__"
@@ -111,8 +111,9 @@ def _options(values: dict) -> PipelineOptions:
         overrides[name] = value
     if overrides.pop("default_base", False):
         overrides.setdefault("api_base", "")
-    if "warmth_enabled" in overrides:
-        overrides["warmth_enabled"] = overrides["warmth_enabled"] == "on"
+    for name in ("warmth_enabled", "debug_enabled"):
+        if name in overrides:
+            overrides[name] = overrides[name] == "on"
     return PipelineOptions(**overrides)
 
 
@@ -130,6 +131,8 @@ def _config_summary() -> str:
         detail = (f"风格 {cfg.warmth_style}　·　最多迭代 {cfg.max_iterations} 次　·　"
                   f"偏色容忍度 {cfg.cast_threshold:g}　·　思考强度 {cfg.vlm_reasoning_effort}　·　"
                   f"模型请求超时 {cfg.vlm_timeout} 秒")
+        if cfg.debug.enabled:
+            summary += f"　/　Debug 开启 · 参考点 {cfg.debug.reference_weighting}"
         if warning:
             summary += f"　{warning}"
     except (OSError, ValueError, TypeError) as exc:
@@ -198,6 +201,12 @@ def _controls(gr):
         with gr.Row():
             choice("reasoning_effort", "思考强度", REASONING_EFFORT_CHOICES)
             number("timeout")
+    with gr.Accordion("Debug", open=False):
+        choice("debug_enabled", "Debug 总开关", [("开启", "on"), ("关闭", "off")],
+               info="开启后文件名标记配置，每张原图附带完整日志，包含模型回答。关闭后忽略所有调试选项。")
+        choice("reference_weighting", "参考点合并方式", [
+            ("等权", "equal"), ("加权", "weighted"), ("同时导出两版", "both"),
+        ], info="仅 Debug 开启时生效，默认等权。导出两版时共用选点、色阶和偏色反馈。")
     return controls
 
 
@@ -267,7 +276,7 @@ def build_demo():
                                       height=360, min_width=270, **image_kwargs)
                     after = gr.Image(label="校色预览", interactive=False, format="png",
                                      height=360, min_width=270, **image_kwargs)
-                downloads = gr.File(label="下载原位深结果", file_count="multiple", height=160,
+                downloads = gr.File(label="下载原位深结果与调试日志", file_count="multiple", height=160,
                                     interactive=False, visible=False)
                 report = gr.Textbox(
                     label="校色报告", lines=5, max_lines=14, interactive=False, elem_id="report",
@@ -320,10 +329,12 @@ def build_demo():
             return select_point(targets, request)
 
         def submit(data, progress=gr.Progress()):
+            batch = BatchDownloads()
             try:
                 options = _options({name: data[field] for name, field in controls.items()})
                 results, status = correct_files(
                     _images(data[files]), options, downloads.GRADIO_CACHE, data[filename], progress,
+                    downloads=batch,
                 )
             except (OSError, ValueError) as exc:
                 results, status = [], f"无法开始校色。{exc}"
@@ -332,11 +343,12 @@ def build_demo():
             original, corrected, selector, targets, key = select_image(results, 0)
             if not results:
                 original = show_files(data[files])[1]
+            outputs.extend(batch.logs)
             if data[bundle] and len(outputs) > 1:
                 try:
-                    outputs.insert(0, package_outputs(outputs))
+                    outputs.insert(0, package_outputs(outputs, batch.debug_suffix))
                 except OSError:
-                    status += "\nZIP 打包失败，请检查磁盘空间。仍可单独下载结果。"
+                    status += "\nZIP 打包失败，请检查磁盘空间。仍可单独下载各文件。"
             return (
                 results, original, corrected,
                 gr.Dropdown(choices=choices, value=0 if choices else None, visible=len(choices) > 1),

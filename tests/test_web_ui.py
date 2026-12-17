@@ -1,9 +1,10 @@
 """在不安装 Gradio 的 CLI 环境中也能验证网页参数与实际校色结果。"""
 
+import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from importlib.util import find_spec
 from io import StringIO
 from pathlib import Path
@@ -11,6 +12,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 import numpy as np
+import requests
 from PIL import Image, ImageOps
 
 from core import CastResult, ConfigManager, Engine
@@ -19,7 +21,7 @@ from core.model_provider import PROVIDERS
 from core.pipeline import PipelineOptions, build_correction_config
 from main import main
 from ui.app import INHERIT, _compare, _config_summary, _options
-from ui.processing import PointPreviews, Upload, correct_files, package_outputs, preview
+from ui.processing import BatchDownloads, PointPreviews, Upload, correct_files, package_outputs, preview
 
 
 class WebPipelineTests(unittest.TestCase):
@@ -287,6 +289,280 @@ class WebPipelineTests(unittest.TestCase):
         with ZipFile(package_outputs([str(target)])) as archive:
             self.assertEqual(archive.namelist(), [target.name])
             self.assertEqual(archive.read(target.name), target.read_bytes())
+
+    def test_confidence_changes_export_but_keeps_point_previews_and_order(self):
+        self.pixels[:] = self.pixels // 2 + 30
+        self.pixels[6:19, 10:23] = (120, 100, 80)
+        self.pixels[29:42, 41:54] = (80, 100, 120)
+        Image.fromarray(self.pixels).save(self.source)
+        outputs = []
+        for score in (0.25, 0.75):
+            regions = [{"center": [0.25, 0.25], "confidence": score},
+                       {"center": [0.75, 0.75], "confidence": 1 - score}]
+            with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}):
+                pairs, report = self.web(detector_mode="vlm_api", provider="ollama",
+                                         warmth_style="none", debug_enabled="on", reference_weighting="weighted")
+            self.assertIn(f"参考点 1 · 置信度 {score:.2f} · 综合权重 {score:.1%}", report)
+            outputs.append((read_rgb(pairs[0].target), pairs[0].point_luts))
+        (first, luts_a), (second, luts_b) = outputs
+        self.assertGreater(first[12, 16, 0], second[12, 16, 0])
+        self.assertLess(first[12, 16, 2], second[12, 16, 2])
+        np.testing.assert_array_equal(luts_a, luts_b)
+
+    def test_debug_both_reuses_points_and_matches_single_modes(self):
+        self.pixels[:] = self.pixels // 2 + 30
+        self.pixels[6:19, 10:23] = (120, 100, 80)
+        self.pixels[29:42, 41:54] = (80, 100, 120)
+        Image.fromarray(self.pixels).save(self.source)
+        regions = [{"center": [0.25, 0.25], "confidence": 0.75},
+                   {"center": [0.75, 0.75], "confidence": 0.25}]
+        self.config.write_text("""{
+            detector: {mode: 'vlm_api', provider: 'ollama'},
+            correction: {film_type: 'positive', warmth_style: 'none'},
+            debug: {enabled: true, reference_weighting: 'both'},
+        }""", encoding="utf-8")
+        saved = self.config.read_bytes()
+        with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}) as locate:
+            pairs, report = self.web(debug_enabled=INHERIT, reference_weighting=INHERIT)
+            locate.assert_called_once()
+            self.assertIn("完成 1/1 张", report)
+            self.assertIn("综合权重 50.0%", report)
+            self.assertIn("综合权重 75.0%", report)
+            self.assertEqual([Path(p.target).name for p in pairs],
+                             ["scan_debug_equal.png", "scan_debug_weighted.png"])
+            self.assertEqual(pairs[0].points, pairs[1].points)
+            self.assertNotEqual(pairs[0].combined_preview, pairs[1].combined_preview)
+            self.assertFalse(np.array_equal(read_rgb(pairs[0].target), read_rgb(pairs[1].target)))
+            for i, mode in enumerate(("equal", "weighted")):
+                single, _ = self.web(reference_weighting=mode)
+                self.assertEqual(len(single), 1)
+                expected = read_rgb(single[0].target)
+                np.testing.assert_array_equal(read_rgb(pairs[i].target), expected)
+                np.testing.assert_array_equal(_compare(pairs, i)[1], expected)
+            normal, _ = self.web(debug_enabled="off")
+            self.assertEqual(Path(normal[0].target).name, "scan.png")
+            np.testing.assert_array_equal(read_rgb(normal[0].target), read_rgb(pairs[0].target))
+            self.cli("--reference-weighting", "weighted")
+            np.testing.assert_array_equal(read_rgb(self.root / "cli_debug_weighted.png"),
+                                          read_rgb(pairs[1].target))
+        self.assertEqual(self.config.read_bytes(), saved)
+
+    def test_debug_batch_duplicate_names_and_archive(self):
+        batch = BatchDownloads()
+        pairs, report = correct_files([self.source, self.source], PipelineOptions(debug_enabled=True, reference_weighting="both"),
+                                      self.root, downloads=batch)
+        self.assertIn("完成 2/2 张", report)
+        names = ["scan_debug_equal.png", "scan_debug_weighted.png",
+                 "scan_2_debug_equal.png", "scan_2_debug_weighted.png"]
+        self.assertEqual([Path(p.target).name for p in pairs], names)
+        self.assertEqual([Path(path).name for path in batch.logs],
+                         ["scan_debug_both.log", "scan_2_debug_both.log"])
+        archive = package_outputs([p.target for p in pairs] + batch.logs, batch.debug_suffix)
+        self.assertEqual(Path(archive).name, "校色结果_debug_both.zip")
+        with ZipFile(archive) as bundle:
+            self.assertEqual(bundle.namelist(), names + [Path(path).name for path in batch.logs])
+            self.assertEqual(bundle.read(names[0]), bundle.read(names[1]))
+
+    def test_debug_log_records_model_retry_samples_and_exports_without_secrets(self):
+        secret = "sensitive-test-credential"
+        self.config.write_text("""{
+            providers: {custom_api_base: "https://localhost:8080/v1?key=privatequery",
+                        custom_api_key: "sensitive-test-credential"},
+            detector: {mode: "vlm_api", provider: "custom", model: "test-vlm"},
+            correction: {warmth_style: "none"},
+        }""", encoding="utf-8")
+        data = {"regions": [
+            {"center": [-1, 0.5], "confidence": 1.0},
+            {"center": [0.25, 0.25], "confidence": 0.9,
+             "description": "备注 " + secret + " data:image/jpeg;base64,YWJjZA=="},
+            {"center": [0.75, 0.75], "confidence": 0.4},
+        ]}
+        self.post.return_value.status_code = 200
+        self.post.return_value.json.side_effect = [
+            {"choices": [{"message": {"content": "bad JSON"}}]},
+            {"model": "actual-vlm", "choices": [{"message": {
+                "content": json.dumps(data, ensure_ascii=False), "reasoning": "private-reasoning",
+            }}]},
+        ]
+        batch = BatchDownloads()
+        pairs, report = correct_files([self.source], PipelineOptions(debug_enabled=True, reference_weighting="both"),
+                                      self.root, downloads=batch)
+        self.assertEqual(len(pairs), 2, report)
+        self.assertEqual(len(batch.logs), 1)
+        text = Path(batch.logs[0]).read_text(encoding="utf-8")
+        for forbidden in (secret, "privatequery", "private-reasoning", "YWJjZA==",
+                          "data:image/", "Authorization", "vlm_api_key"):
+            self.assertNotIn(forbidden, text)
+        entries = [json.loads(line) for line in text.splitlines()]
+        self.assertEqual(entries[0]["config"]["vlm_host"], "localhost")
+        self.assertEqual(entries[0]["config"]["vlm_model"], "test-vlm")
+        self.assertEqual(entries[-1]["event"], "complete")
+        self.assertTrue(all("time" in e and e["elapsed_ms"] >= 0 for e in entries))
+        events = [e["event"] for e in entries]
+        self.assertEqual(events.count("vlm_request"), 2)
+        self.assertEqual(events.count("vlm_response"), 2)
+        self.assertEqual(events.count("sample"), 2)
+        self.assertEqual(events.count("saved"), 2)
+        for name in ("decoded", "preprocess", "vlm_error", "rejected", "window", "levels", "feedback"):
+            self.assertIn(name, events)
+        equal, weighted = [e for e in entries if e["event"] == "result"]
+        for result in (equal, weighted):
+            self.assertEqual(result["cast_source"], "skipped")
+            self.assertIsNone(result["final_cast"])
+            self.assertEqual(result["iterations"], 0)
+        self.assertEqual(equal["weights"], [0.5, 0.5])
+        self.assertNotEqual(equal["weights"], weighted["weights"])
+        self.assertEqual(weighted["confidences"], [0.9, 0.4])
+        self.assertEqual(equal["points"], weighted["points"])
+
+    def test_vlm_connection_error_redacts_query_in_log_and_report(self):
+        # urllib3 的连接失败消息通常只包含请求路径，密钥也可能与 Authorization 不同。
+        self.post.side_effect = requests.ConnectionError(
+            "Max retries exceeded with url: /v1?key=privatequery&sig=othersecret/chat/completions "
+            "(Caused by NewConnectionError)"
+        )
+        for enabled in (False, True):
+            batch = BatchDownloads()
+            options = PipelineOptions(detector_mode="vlm_api", provider="custom",
+                                      api_base="https://example.invalid/v1?key=privatequery&sig=othersecret",
+                                      api_key="header-secret", debug_enabled=enabled)
+            with self.subTest(debug=enabled), redirect_stdout(StringIO()) as console:
+                pairs, report = correct_files([self.source], options, self.root, downloads=batch)
+                self.assertFalse(pairs)
+                self.assertEqual(len(batch.logs), int(enabled))
+                text = Path(batch.logs[0]).read_text(encoding="utf-8") if enabled else ""
+                if enabled:
+                    records = [json.loads(line) for line in text.splitlines()]
+                    self.assertTrue({"vlm_error", "mask_error", "message", "failure"} <=
+                                    {record["event"] for record in records})
+                    self.assertIn("ConnectionError", records[-1]["traceback"])
+                for output in (text, console.getvalue(), report):
+                    self.assertNotIn("privatequery", output)
+                    self.assertNotIn("othersecret", output)
+                self.assertIn("Max retries exceeded with url: /v1", report)
+                self.assertIn("NewConnectionError", report)
+
+    def test_cli_redacts_queries_on_connection_failure(self):
+        self.post.side_effect = requests.ConnectionError(
+            "POST https://example.invalid/v1?sig=firstsecret failed at /?key=secondsecret"
+        )
+        with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+            with self.assertRaises(SystemExit) as error:
+                self.cli("--debug", "-d", "vlm_api", "--provider", "ollama")
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("POST https://example.invalid/v1 failed at /", stderr.getvalue())
+        for secret in ("firstsecret", "secondsecret"):
+            self.assertNotIn(secret, stdout.getvalue() + stderr.getvalue())
+
+    def test_debug_log_download_even_when_no_image_can_be_exported(self):
+        broken = self.root / "bad.png"
+        broken.write_bytes(b"bad image")
+        batch = BatchDownloads()
+        pairs, report = correct_files([broken], PipelineOptions(debug_enabled=True, reference_weighting="weighted"),
+                                      self.root, downloads=batch)
+        self.assertFalse(pairs)
+        self.assertIn("bad_debug_weighted.log", report)
+        self.assertEqual(len(batch.logs), 1)
+        last = json.loads(Path(batch.logs[0]).read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(last["event"], "failure")
+        self.assertIn("traceback", last)
+        normal = BatchDownloads()
+        correct_files([self.source], PipelineOptions(), self.root, downloads=normal)
+        self.assertFalse(normal.logs)
+        self.assertEqual(normal.debug_suffix, "")
+
+    def test_debug_single_point_shares_final_vlm_call(self):
+        pairs, report = correct_files([self.source], PipelineOptions(
+            debug_enabled=True, reference_weighting="both", detector_mode="vlm_api", provider="ollama",
+        ), self.root, filename="night.test.png")
+        self.assertEqual(self.post.call_count, 2, report)
+        self.assertEqual([Path(p.target).name for p in pairs],
+                         ["night.test_debug_equal.png", "night.test_debug_weighted.png"])
+        self.assertEqual(pairs[0].points, ((0.5, 0.5),))
+        self.assertIn("没有权重差异", report)
+        self.assertEqual(report.count("未独立检测"), 1)
+        self.assertEqual(report.count("偏色检测 1 次"), 1)
+        np.testing.assert_array_equal(read_rgb(pairs[0].target), read_rgb(pairs[1].target))
+
+    def test_both_marks_shared_feedback_without_copying_equal_diagnosis(self):
+        self.pixels[6:19, 10:23] = (150, 100, 50)
+        self.pixels[29:42, 41:54] = (50, 100, 150)
+        Image.fromarray(self.pixels).save(self.source)
+        regions = [{"center": [0.25, 0.25], "confidence": 0.9},
+                   {"center": [0.75, 0.75], "confidence": 0.1}]
+        options = PipelineOptions(debug_enabled=True, reference_weighting="both",
+                                  detector_mode="vlm_api", provider="ollama")
+        cfg, _ = build_correction_config(ConfigManager(), options)
+        cast = CastResult("ok", 0, 1, 1, "equal-only observation")
+        with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}), \
+             patch("core.cast_detector.VLModelCastDetector.detect", return_value=cast) as detect:
+            results = dict(Engine(cfg).correct_outputs(self.pixels))
+            detect.assert_called_once()
+            self.assertIs(results["equal"].final_cast, cast)
+            self.assertIsNone(results["weighted"].final_cast)
+            self.assertEqual(results["weighted"].iterations, 0)
+            self.assertEqual(results["weighted"].cast_source, "shared_equal")
+
+            batch = BatchDownloads()
+            pairs, report = correct_files([self.source], options, self.root, downloads=batch)
+            self.assertEqual(len(pairs), 2, report)
+            self.assertEqual(report.count("equal-only observation"), 1)
+            self.assertIn("未独立检测", report)
+            records = [json.loads(line) for line in Path(batch.logs[0]).read_text(encoding="utf-8").splitlines()]
+            equal, weighted = [e for e in records if e["event"] == "result"]
+            self.assertEqual(equal["cast_source"], "self")
+            self.assertEqual(equal["final_cast"]["detail"], cast.detail)
+            self.assertEqual(weighted["cast_source"], "shared_equal")
+            self.assertEqual(weighted["iterations"], 0)
+            self.assertIsNone(weighted["final_cast"])
+
+            with redirect_stdout(StringIO()) as console:
+                self.cli("--debug", "--reference-weighting", "both", "-d", "vlm_api")
+            self.assertEqual(console.getvalue().count("最终偏色"), 1)
+            self.assertIn("未独立检测", console.getvalue())
+            self.assertEqual(detect.call_count, 3)  # 引擎、Web、CLI 各一次
+
+            single, report = self.web(debug_enabled="on", reference_weighting="weighted",
+                                      detector_mode="vlm_api", provider="ollama")
+            self.assertEqual(len(single), 1, report)
+            self.assertIn("equal-only observation", report)
+            self.assertNotIn("未独立检测", report)
+            self.assertEqual(detect.call_count, 4)
+
+    @unittest.skipUnless(find_spec("tifffile"), "需要 tifffile")
+    def test_debug_16bit_uses_same_warmth_and_final_adjustment(self):
+        import tifffile
+        self.source = self.root / "scan.tif"
+        pixels = np.random.default_rng(5).integers(0, 65536, self.pixels.shape, dtype=np.uint16)
+        pixels[6:19, 10:23] = (31000, 30000, 29000)
+        pixels[29:42, 41:54] = (29000, 30000, 31000)
+        tifffile.imwrite(self.source, pixels, photometric="rgb")
+        regions = [{"center": [0.25, 0.25], "confidence": 0.8},
+                   {"center": [0.75, 0.75], "confidence": 0.2}]
+        with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}) as locate, \
+             patch("core.cast_detector.VLModelCastDetector.detect",
+                   return_value=CastResult("blue", 0.6, 1, 0.4)) as detect:
+            options = dict(detector_mode="vlm_api", provider="ollama", film_type="negative",
+                           warmth_enabled="on", warmth_style="natural")
+            pairs, report = self.web(debug_enabled="on", reference_weighting="both", **options)
+            self.assertEqual(len(pairs), 2, report)
+            locate.assert_called_once()
+            detect.assert_called_once()
+            for pair, mode in zip(pairs, ("equal", "weighted")):
+                single, _ = self.web(debug_enabled="on", reference_weighting=mode, **options)
+                actual = read_rgb(pair.target)
+                self.assertEqual(actual.dtype, np.uint16)
+                np.testing.assert_array_equal(actual, read_rgb(single[0].target))
+            self.assertFalse(np.array_equal(read_rgb(pairs[0].target), read_rgb(pairs[1].target)))
+
+    def test_invalid_debug_configuration_rejected_before_processing(self):
+        for value in ("{enabled:'false'}", "{enabled:true,reference_weighting:'typo'}", "true"):
+            with self.subTest(value=value):
+                self.config.write_text("{debug:" + value + "}", encoding="utf-8")
+                pairs, report = self.web()
+                self.assertFalse(pairs)
+                self.assertIn("debug", report)
+        self.post.assert_not_called()
 
     def test_point_previews_change_only_the_selected_compensation(self):
         # 两个采样区分别偏红和偏蓝。固定黑白场后，单点补偿应向相反方向变化。

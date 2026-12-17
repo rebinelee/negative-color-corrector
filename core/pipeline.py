@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .config_manager import AppConfig, ConfigManager
+from .config_manager import AppConfig, ConfigManager, DebugConfig
 from .engine import CorrectionConfig
 from .model_provider import PROVIDERS, api_origin, provider_for_base
 
@@ -25,6 +25,8 @@ class PipelineOptions:
     api_key: Optional[str] = field(default=None, repr=False)
     reasoning_effort: Optional[str] = None
     timeout: Optional[int] = None
+    debug_enabled: Optional[bool] = None
+    reference_weighting: Optional[str] = None
 
 
 def resolve_vlm(options: PipelineOptions, cfg: AppConfig, cfg_mgr: ConfigManager,
@@ -108,7 +110,15 @@ def build_correction_config(
         warning = f"已禁用可选 VLM，继续离线校色: {exc}"
         model, base, key = "", "", ""
 
+    debug = DebugConfig(
+        enabled=use(options.debug_enabled, cfg.debug.enabled),
+        reference_weighting=use(options.reference_weighting, cfg.debug.reference_weighting),
+    )
+    if not debug.enabled and options.reference_weighting in ("weighted", "both"):
+        warning = (warning + "\nDebug 已关闭，本次忽略参考点调试选项，按等权校色并沿用原文件名。").strip()
+
     return CorrectionConfig(
+        debug=debug,
         film_type=use(options.film_type, correction.film_type),
         warmth_style=use(options.warmth_style, correction.warmth_style),
         warmth_enabled=use(options.warmth_enabled, correction.warmth_enabled),

@@ -1,10 +1,16 @@
 """CLI 和 Web UI 共用的原图读写。只在显示预览时降到 8 位。"""
 
 import os
+from contextlib import contextmanager
+from itertools import count
 from pathlib import Path, PureWindowsPath
+from typing import Iterator
 
 import numpy as np
 from PIL import Image
+
+from .config_manager import DebugConfig
+from .debug_log import event, record_input
 
 BATCH_LIMIT = 40
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tiff", ".tif", ".bmp", ".webp"}
@@ -118,6 +124,7 @@ def read_rgb(path: str) -> np.ndarray:
 def load_image_with_dtype(path: str) -> tuple[np.ndarray, np.dtype]:
     """同时返回引擎输入和原始 RGB 类型，区分 8 位转浮点与原生浮点。"""
     pixels = read_rgb(path)
+    record_input(pixels)
     image = pixels.astype(np.float32) if pixels.dtype == np.uint8 else pixels
     return image, pixels.dtype
 
@@ -130,6 +137,7 @@ def load_image(path: str) -> np.ndarray:
 def save_image(path: str, pixels: np.ndarray) -> None:
     """按扩展名保存引擎输出，防止 16 位数据被截断或写入错误格式。"""
     target = Path(path)
+    event("saving", filename=target.name, dtype=str(pixels.dtype), shape=pixels.shape)
     if pixels.dtype == np.uint16:
         if target.suffix.lower() in (".tif", ".tiff"):
             import tifffile
@@ -141,6 +149,41 @@ def save_image(path: str, pixels: np.ndarray) -> None:
             raise ValueError("保留 16 位色深需要使用 .tif、.tiff 或 .png 扩展名")
     else:
         Image.fromarray(pixels).save(target)
+    event("saved", filename=target.name)
+
+
+@contextmanager
+def reserve_output_paths(path: Path, debug: DebugConfig, *, unique: bool = False) -> Iterator[dict[str, Path]]:
+    """调试时按文件名前缀跨进程预留整组编号，直到图片与日志全部关闭。"""
+    weighting = debug.effective_weighting
+    modes = ("equal", "weighted") if weighting == "both" else (weighting,)
+    for index in count(1):
+        stem = path.stem if index == 1 else f"{path.stem}_{index}"
+        if not debug.enabled:
+            target = path.with_name(stem + path.suffix)
+            if unique and target.exists():
+                continue
+            yield {"equal": target}
+            return
+
+        targets = {
+            mode: path.with_name(f"{stem}_debug_{mode}{path.suffix}")
+            for mode in modes
+        }
+        targets["log"] = path.with_name(f"{stem}{debug.file_suffix}.log")
+        # both 与单版的日志名不同，但可能共用图片路径，必须用同一个锁。
+        lock = path.with_name(f".{stem}_debug.lock")
+        try:
+            lock.touch(exist_ok=False)
+        except FileExistsError:
+            continue
+        try:
+            if any(p.exists() for p in targets.values()):
+                continue
+            yield targets
+            return
+        finally:
+            lock.unlink(missing_ok=True)
 
 
 def normalize_output_filename(output_filename: str, input_path: str) -> str:

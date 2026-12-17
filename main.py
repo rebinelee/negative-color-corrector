@@ -18,10 +18,13 @@
 import os
 import sys
 import argparse
+from pathlib import Path
 
 from core.cast_detector import REASONING_EFFORT_CHOICES
+from core.debug_log import debug_session, redact_text
+from core.config_manager import REFERENCE_WEIGHTINGS
 from core.image_io import (
-    BATCH_LIMIT, IMAGE_EXTENSIONS, load_image, save_image,
+    BATCH_LIMIT, IMAGE_EXTENSIONS, load_image, reserve_output_paths, save_image,
     normalize_output_filename as _normalize_output_filename,
 )
 from core.pipeline import PipelineOptions, build_correction_config
@@ -76,6 +79,10 @@ def main():
                         help="AI 反馈最大迭代次数")
     parser.add_argument("--threshold", type=float, default=None,
                         help="偏色容忍度")
+    parser.add_argument("--debug", action=argparse.BooleanOptionalAction, default=None,
+                        help="Debug 总开关。开启后每张图记录完整日志，文件名标记调试配置")
+    parser.add_argument("--reference-weighting", choices=REFERENCE_WEIGHTINGS,
+                        help="仅 Debug 开启时生效。中性灰参考点按 equal 等权、weighted 加权或 both 同时导出两版")
     parser.add_argument("--no-cli", action="store_true",
                         help="启动 GUI 界面（而非 CLI 模式）")
     parser.add_argument("--gui", action="store_true",
@@ -166,6 +173,8 @@ def _run_cli(args) -> int:
         model=args.model,
         reasoning_effort=args.reasoning_effort,
         timeout=args.timeout,
+        debug_enabled=args.debug,
+        reference_weighting=args.reference_weighting,
     )
     try:
         config, warning = build_correction_config(ConfigManager(), options)
@@ -189,41 +198,45 @@ def _run_cli(args) -> int:
             if is_batch:
                 print(f"\n--- [{idx}/{total}] {os.path.basename(input_path)} ---")
 
-            print(f"[NCC] 加载: {input_path}")
-            img = load_image(input_path)
-            print(f"[NCC] 输入 dtype={img.dtype}, range=[{img.min()}, {img.max()}]")
+            base = Path(args.output or _default_output(input_path, args.output_filename))
+            with (
+                reserve_output_paths(base, config.debug) as targets,
+                debug_session(input_path, targets, config, warning, entry="cli"),
+            ):
+                if "log" in targets:
+                    print(f"[NCC] 调试日志: {targets['log']}")
+                print(f"[NCC] 加载: {input_path}")
+                img = load_image(input_path)
+                print(f"[NCC] 输入 dtype={img.dtype}, range=[{img.min()}, {img.max()}]")
 
-            # 执行校色
-            engine = Engine(config)
-            result = engine.correct(img)
-
-            # 检测器降级警告
-            if result.detector_warning:
-                print(f"[NCC] 警告: {result.detector_warning}")
-
-            # 保存（保留原始位深）
-            output_path = args.output or _default_output(
-                input_path, args.output_filename)
-            save_image(output_path, result.image)
-
-            # 单图模式输出详细信息，批量模式只输出文件名
-            if is_batch:
-                print(f"  已保存 {os.path.basename(output_path)}")
-            else:
-                print(f"[NCC] 完成!")
-                print(f"     色罩分析: {result.mask_info.method} "
-                      f"(scale R={result.mask_info.scale_r:.3f}, "
-                      f"G={result.mask_info.scale_g:.3f}, "
-                      f"B={result.mask_info.scale_b:.3f})")
-                print(f"     暖调: {result.warm_style}")
-                print(f"     偏色检测迭代: {result.iterations} 次")
-                print(f"     最终偏色: {result.final_cast.cast_type} "
-                      f"(severity={result.final_cast.severity:.3f})")
-                print(f"[NCC] 已保存: {output_path}")
+                # 执行校色
+                engine = Engine(config)
+                outputs = engine.correct_outputs(img)
+                del img
+                for mode, result in outputs:
+                    if result.detector_warning:
+                        print(f"[NCC] 警告: {result.detector_warning}")
+                    save_image(targets[mode], result.image)
+                    if not is_batch:
+                        mask = result.mask_info
+                        print(f"     色罩分析: {mask.method} "
+                              f"(scale R={mask.scale_r:.3f}, G={mask.scale_g:.3f}, B={mask.scale_b:.3f})")
+                        print(f"     暖调: {result.warm_style}")
+                    if result.cast_source == "shared_equal":
+                        print("[NCC] 加权版沿用等权版的偏色反馈，未独立检测。")
+                    elif not is_batch and result.iterations and result.final_cast is not None:
+                        print(f"     偏色检测迭代: {result.iterations} 次")
+                        print(f"     最终偏色: {result.final_cast.cast_type} "
+                              f"(severity={result.final_cast.severity:.3f})")
+                    elif not is_batch:
+                        print("     已跳过偏色检测。")
+                    print(f"[NCC] 已保存: {targets[mode]}")
+                    del result
 
         except Exception as e:
             failed += 1
-            print(f"[NCC] 处理失败 [{idx}/{total}] {input_path}: {e}", file=sys.stderr)
+            error = redact_text(str(e), config.vlm_api_key)
+            print(f"[NCC] 处理失败 [{idx}/{total}] {input_path}: {error}", file=sys.stderr)
 
     if is_batch:
         print(f"\n{'='*50}")

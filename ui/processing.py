@@ -13,9 +13,11 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from core import ConfigManager, Engine
+from core.debug_log import debug_session, redact_text
 from core.engine import MAX_POINT_PREVIEWS
 from core.image_io import (
-    BATCH_LIMIT, IMAGE_EXTENSIONS, load_image_with_dtype, normalize_output_filename, read_rgb, save_image,
+    BATCH_LIMIT, IMAGE_EXTENSIONS, load_image_with_dtype, normalize_output_filename, reserve_output_paths,
+    read_rgb, save_image,
 )
 from core.pipeline import PipelineOptions, build_correction_config
 
@@ -57,6 +59,13 @@ class PreviewPair(NamedTuple):
     points: tuple[tuple[float, float], ...]
     point_luts: tuple[np.ndarray, ...]
     combined_preview: str
+
+
+@dataclass
+class BatchDownloads:
+    """本批次的下载信息，即使没有成功导出的图片也要保留日志和命名配置。"""
+    logs: list[str] = field(default_factory=list)
+    debug_suffix: str = ""
 
 
 def _thumbnail(pixels: np.ndarray) -> Image.Image:
@@ -133,7 +142,7 @@ class PointPreviews:
         return marked, corrected
 
     def render(self, point=0):
-        # 多点综合预览已在本批独立的 previews 目录中，文件名为图片序号。
+        # 多点综合预览按图片序号和导出模式分别缓存。
         combined = Path(self.pair.combined_preview)
         before = combined.with_suffix(f".source-{point}.png")
         after = combined.with_suffix(f".point-{point}.png") if point else combined
@@ -239,9 +248,9 @@ def _draw_markers(image, layout, selected=0, hit_at=None):
             draw.ellipse((x-r, y-r, x+r, y+r), outline=color, width=stroke)
 
 
-def package_outputs(outputs: list[str]) -> str:
-    """只打包本批成功导出的文件，保留原文件供单独下载和对比。"""
-    archive = Path(outputs[0]).with_name("校色结果.zip")
+def package_outputs(outputs: list[str], debug_suffix: str = "") -> str:
+    """打包本批的图片和日志，保留各文件供单独下载。"""
+    archive = Path(outputs[0]).with_name(f"校色结果{debug_suffix}.zip")
     try:
         with ZipFile(archive, "w") as bundle:
             for path in outputs:
@@ -263,13 +272,19 @@ def _report(result, config) -> str:
     ]
     if mask.neutral_points:
         lines.append(f"原图标出 {len(mask.neutral_points)} 个 VLM 中性灰采样点。")
+        if 1 <= len(mask.point_weights) <= MAX_POINT_PREVIEWS:
+            for i, (score, weight) in enumerate(zip(mask.point_confidences, mask.point_weights), 1):
+                label = f"{score:.2f}" if score is not None else "未提供"
+                lines.append(f"参考点 {i} · 置信度 {label} · 综合权重 {weight:.1%}")
         if len(mask.neutral_points) > MAX_POINT_PREVIEWS:
             lines.append(f"有效点超过 {MAX_POINT_PREVIEWS} 个，仅提供综合预览。全部有效点均已参与校色。")
     if (config.vlm_api_key or config.vlm_allow_keyless) and mask.method != "vlm_gray":
         lines.append("模型未能定位中性灰，色罩分析已回退到本地算法。")
-    if config.warmth_style == "none":
+    if result.cast_source == "shared_equal":
+        lines.append("加权版沿用等权版的偏色反馈，未独立检测。")
+    elif config.warmth_style == "none":
         lines.append("风格为 none，已跳过最终偏色检测。")
-    elif result.iterations == 0:
+    elif result.iterations == 0 or cast is None:
         lines.append("迭代次数为 0，已跳过最终偏色检测。")
     else:
         lines.append(f"偏色检测 {result.iterations} 次 · {cast.cast_type} · 程度 {cast.severity:.3f}")
@@ -280,7 +295,8 @@ def _report(result, config) -> str:
     return "\n".join(lines)
 
 
-def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progress=None):
+def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progress=None, *,
+                  downloads: BatchDownloads | None = None):
     """返回每张图的原路径、导出路径、中性灰坐标及批次报告。"""
     if not paths:
         return [], "请先上传图片。"
@@ -301,6 +317,14 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
     pairs = []
     film = "负片" if config.film_type == "negative" else "正片"
     reports = [f"{film} · 色阶裁剪 {config.levels_percentile:g}% · 检测模式 {config.detector_mode}"]
+    debug = config.debug
+    if downloads is not None:
+        downloads.debug_suffix = debug.file_suffix
+    if debug.enabled:
+        reports.append(f"Debug 开启 · 参考点 {debug.reference_weighting}")
+        if debug.reference_weighting == "both":
+            reports.append("两版共用中性灰参考点和色阶。")
+    completed = 0
     if warning:
         reports.append(warning)
     if config.vlm_api_key or config.vlm_allow_keyless:
@@ -313,31 +337,36 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
         if progress is not None:
             progress((index - 1, len(paths)), desc=f"正在校色 {index}/{len(paths)} · {source.name}")
         try:
-            if source.suffix.lower() not in IMAGE_EXTENSIONS:
-                raise ValueError("不支持的图片格式")
-            target = output_dir / (filename or source.name)
-            suffix = 2
-            while target.exists():
-                target = output_dir / f"{source.stem}_{suffix}{source.suffix}"
-                suffix += 1
-            image, source_dtype = load_image_with_dtype(_ready_path(path))
-            result = Engine(config).correct(image, point_previews=source_dtype in POINT_PREVIEW_DTYPES)
-            del image
-            combined_preview = target
-            if result.point_luts:
-                # 单点和综合预览均从编码前像素缩图，避免 JPEG 等有损压缩干扰对比。
-                combined_preview = output_dir / "previews" / f"{index}.png"
-                combined_preview.parent.mkdir(exist_ok=True)
-                _thumbnail(result.image).save(combined_preview)
-            save_image(target, result.image)
-            reports.append(f"\n{index}. {target.name}\n{_report(result, config)}")
-            pairs.append(PreviewPair(str(source), str(target), result.mask_info.neutral_points,
-                                     result.point_luts, str(combined_preview)))
-            del result  # 下一张大幅扫描校色前释放本张全分辨率结果
+            with (
+                reserve_output_paths(output_dir / (filename or source.name), debug, unique=True) as targets,
+                debug_session(source, targets, config, warning, entry="web"),
+            ):
+                if "log" in targets:
+                    reports.append(f"调试日志 · {targets['log'].name}")
+                    if downloads is not None:
+                        downloads.logs.append(str(targets["log"]))
+                if source.suffix.lower() not in IMAGE_EXTENSIONS:
+                    raise ValueError("不支持的图片格式")
+                image, source_dtype = load_image_with_dtype(_ready_path(path))
+                outputs = Engine(config).correct_outputs(image, point_previews=source_dtype in POINT_PREVIEW_DTYPES)
+                del image
+                for mode, result in outputs:
+                    target = targets[mode]
+                    combined_preview = target
+                    if result.point_luts:
+                        # 预览从编码前像素缩图，等权与加权各自保留一份。
+                        combined_preview = output_dir / "previews" / f"{index}-{mode}.png"
+                        combined_preview.parent.mkdir(exist_ok=True)
+                        _thumbnail(result.image).save(combined_preview)
+                    save_image(target, result.image)
+                    reports.append(f"\n{index}. {target.name}\n{_report(result, config)}")
+                    if mode == "equal" and debug.effective_weighting == "both" and result.mask_info.weighted_variant is None:
+                        reports.append("没有权重差异，两版使用相同的校色结果。")
+                    pairs.append(PreviewPair(str(source), str(target), result.mask_info.neutral_points,
+                                             result.point_luts, str(combined_preview)))
+                    del result
+            completed += 1
         except Exception as exc:
             reports.append(f"\n{index}. {source.name} · 校色失败\n{exc}")
-    report = f"完成 {len(pairs)}/{len(paths)} 张 · " + "\n".join(reports)
-    # 服务端错误或模型文本可能回显请求中的密钥。
-    if config.vlm_api_key:
-        report = report.replace(config.vlm_api_key, "***")
-    return pairs, report
+    report = f"完成 {completed}/{len(paths)} 张 · 导出 {len(pairs)} 份 · " + "\n".join(reports)
+    return pairs, redact_text(report, config.vlm_api_key)

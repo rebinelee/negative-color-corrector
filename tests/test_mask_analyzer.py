@@ -7,6 +7,8 @@ from unittest.mock import patch
 import numpy as np
 
 from core import mask_analyzer
+from core.auto_levels import level_bounds
+from core.channel_comp import manual_compensation
 
 
 class MaskAnalyzerTests(unittest.TestCase):
@@ -157,10 +159,107 @@ class MaskAnalyzerTests(unittest.TestCase):
             image, [0.5, 0.5], side_min=3, side_max=11)
 
         self.assertIsNotNone(res)
-        ref, r = res
+        ref, r, error = res
+        self.assertGreaterEqual(error, 0.0)
         self.assertGreaterEqual(r, 1)     # side>=3 -> r>=1
         self.assertLessEqual(r, 5)        # side<=11 -> r<=5
         self.assertEqual(ref.shape, (3,))
+
+    def test_flat_color_keeps_equal_weight_when_only_3x3_fits(self):
+        image = np.full((40, 40, 3), 100, dtype=np.float32)
+        image[:, :20] = [180, 100, 20]
+        for x in (1, 2):
+            with self.subTest(x=x):
+                regions = [{"center": [px / 39, 0.5], "confidence": 0.8} for px in (x, 30)]
+                with patch.object(mask_analyzer, "_request_vlm_json", return_value={"regions": regions}):
+                    mask = mask_analyzer._vlm_find_neutral_gray(image, {"reference_weighting": "weighted"})
+                np.testing.assert_allclose(mask.point_weights, [0.5, 0.5])
+                np.testing.assert_allclose([mask.ref_r, mask.ref_g, mask.ref_b], [140, 100, 60])
+
+    def test_3x3_noise_measures_spatial_variation_per_channel(self):
+        image = np.full((3, 3, 3), [180, 100, 20], dtype=np.float32)
+        image[:, :, 0] += [-3, 0, 3]
+        _, _, error = mask_analyzer._sample_neighborhood_adaptive(image, [0.5, 0.5])
+        # 红通道块内标准差和块均值的标准差都是 1.5，另外两通道均为 0。
+        noise = np.sqrt(2) * (1.5 / 3) / 100 / 3
+        bias = (1.5 / 180) / 3
+        self.assertAlmostEqual(error, np.hypot(noise, bias))
+
+    def test_window_error_includes_all_four_edges(self):
+        for side in (3, 5, 7, 9, 11):
+            image = np.full((side, side, 3), [160, 100, 60], dtype=np.float32)
+            image[-1] = [20, 230, 70]
+            errors = []
+            for rotation in range(4):
+                with self.subTest(side=side, rotation=rotation):
+                    window = np.rot90(image, rotation)
+                    mean, _, error = mask_analyzer._sample_neighborhood_adaptive(
+                        window, [0.5, 0.5], side_min=side, side_max=side)
+                    np.testing.assert_allclose(mean, image.mean(axis=(0, 1)))
+                    self.assertGreater(error, 0)
+                    errors.append(error)
+            np.testing.assert_allclose(errors, errors[0], rtol=1e-6)
+
+    def test_adaptive_window_excludes_contaminated_last_row(self):
+        image = np.full((11, 11, 3), [160, 100, 60], dtype=np.float32)
+        image[7:] = [20, 230, 70]
+        mean, radius, error = mask_analyzer._sample_neighborhood_adaptive(image, [0.5, 0.5])
+        self.assertEqual(radius, 1)
+        np.testing.assert_array_equal(mean, [160, 100, 60])
+        self.assertEqual(error, 0)
+
+    def test_adaptive_window_expands_for_uniformly_distributed_noise(self):
+        image = np.full((11, 11, 3), [160, 100, 60], dtype=np.float32)
+        image[::2] += 2
+        image[1::2] -= 2
+        _, radius, error = mask_analyzer._sample_neighborhood_adaptive(image, [0.5, 0.5])
+        self.assertEqual(radius, 5)
+        self.assertGreater(error, 0)
+
+    def test_confidence_weights_rgb_after_invalid_centers_are_removed(self):
+        image = np.full((40, 40, 3), [120, 100, 80], dtype=np.float32)
+        image[:, 20:] = [80, 100, 120]
+        regions = [
+            {"center": [0.25, 0.5], "confidence": "0.25"},
+            {"center": [2, 0.5], "confidence": 1},
+            {"center": [0.75, 0.5], "confidence": 0.75},
+        ]
+        with patch.object(mask_analyzer, "_request_vlm_json", return_value={"regions": regions}):
+            mask = mask_analyzer._vlm_find_neutral_gray(image, {"reference_weighting": "weighted"})
+        self.assertEqual(mask.neutral_points, ((0.25, 0.5), (0.75, 0.5)))
+        self.assertEqual(mask.point_confidences, (0.25, 0.75))
+        self.assertEqual(mask.point_weights, (0.25, 0.75))
+        self.assertEqual(mask.confidence, 0.5)
+        self.assertEqual((mask.ref_r, mask.ref_g, mask.ref_b), (90, 100, 110))
+        self.assertEqual(mask.level_scales, (1, 1, 1))
+
+    def test_noisy_window_gets_less_weight_at_equal_confidence(self):
+        image = np.full((40, 40, 3), 100, dtype=np.float32)
+        image[::2, 20:] = 130
+        regions = [{"center": [x, 0.5], "confidence": 0.9} for x in (0.25, 0.75)]
+        with patch.object(mask_analyzer, "_request_vlm_json", return_value={"regions": regions}):
+            mask = mask_analyzer._vlm_find_neutral_gray(image, {"reference_weighting": "weighted"})
+        self.assertGreater(mask.point_weights[0], mask.point_weights[1])
+        self.assertAlmostEqual(sum(mask.point_weights), 1.0)
+
+    def test_missing_invalid_and_zero_confidences(self):
+        for bad in (None, True, "NaN", "inf", -0.1, 1.1, [], {}):
+            self.assertIsNone(mask_analyzer._region_confidence(bad))
+        for scores in ((None, None), (0, 0), (0.5, None)):
+            _, weights = mask_analyzer._reference_weights(scores, [0, 0.03])
+            np.testing.assert_allclose(weights, [2/3, 1/3])
+        _, weights = mask_analyzer._reference_weights([0, 0.5], [0, 0.03])
+        np.testing.assert_array_equal(weights, [0, 1])
+
+    def test_scaled_bounds_match_equal_compensation_including_clipping(self):
+        rng = np.random.default_rng(0)
+        for maximum in (255.0, 65535.0):
+            image = rng.uniform(0, maximum, (60, 50, 3)).astype(np.float32)
+            scales = (1.3, 0.71, 1.0)
+            image[:, :, 2] = 10
+            expected = manual_compensation(image, *scales, max_val=maximum)
+            self.assertEqual(level_bounds(image, 0.2, scales=scales, max_val=maximum),
+                             level_bounds(expected, 0.2))
 
     def test_adaptive_sampling_returns_none_when_no_bounds_fit(self):
         # 2x2 图：最小 side=3 已在中心越界，全部候选不可用 -> None

@@ -14,6 +14,7 @@ import base64
 import os
 import requests
 import numpy as np
+from .debug_log import diagnostic, event
 from PIL import Image
 from .model_provider import PROVIDERS, provider_for_base
 
@@ -216,7 +217,7 @@ Check: Are whites/greys neutral? Sky natural? Brick/warm tones red-brown?"""
             severity = float(data.get("severity", 0))
             neutral_score = float(data.get("neutral_score", 0.7))
             detail = data.get("detail", "")
-            print(f"[VLM] cast={cast_type}, severity={severity:.3f}, "
+            diagnostic(f"[VLM] cast={cast_type}, severity={severity:.3f}, "
                   f"neutral_score={neutral_score:.2f}, detail={detail}")
             return CastResult(
                 cast_type=cast_type,
@@ -226,7 +227,7 @@ Check: Are whites/greys neutral? Sky natural? Brick/warm tones red-brown?"""
                 detail=detail,
             )
         except (json.JSONDecodeError, KeyError, ValueError):
-            print(f"[VLM] 响应解析失败: {response[:200]}")
+            diagnostic(f"[VLM] 响应解析失败: {response[:200]}")
             return CastResult("ok", 0, 0, 0.5,
                               detail="模型响应解析失败")
 
@@ -412,7 +413,7 @@ class DetectorFactory:
                 warning = "VLM 不可用（未配置 API Key），已回退到启发式算法"
             else:
                 warning = "VLM 不可用，已回退到启发式算法"
-            print(f"[DetectorFactory] {warning}")
+            diagnostic(f"[DetectorFactory] {warning}")
             return HeuristicCastDetector(), warning
 
         raise ValueError(
@@ -564,12 +565,21 @@ def _call_vlm_api(
     # 确定 API URL
     url = f"{base}/chat/completions"
 
-    resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+    def send():
+        # 只记录文本和请求参数，不能序列化 headers 或含图片的 messages。
+        event("vlm_request", model=model, prompt=prompt, timeout=timeout,
+              temperature=payload.get("temperature"),
+              reasoning=payload.get("reasoning", payload.get("reasoning_effort")))
+        response = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        event("vlm_http", status=getattr(response, "status_code", None))
+        return response
+
+    resp = send()
     if not resp.ok and _temperature_rejected(resp):
-        print("[VLM] 接口拒绝 temperature，改用默认温度重试")
+        diagnostic("[VLM] 接口拒绝 temperature，改用默认温度重试")
         payload = payload.copy()
         del payload["temperature"]
-        resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        resp = send()
     if not resp.ok:
         # 尝试提取 API 返回的错误信息
         try:
@@ -601,6 +611,8 @@ def _call_vlm_api(
     content = msg.get("content")
     if content is not None and not isinstance(content, str):
         raise RuntimeError("VLM API 响应的 message.content 应为文本")
+    event("vlm_response", model=data.get("model"), content=content,
+          finish_reason=choice.get("finish_reason"), usage=data.get("usage"))
 
     # 尝试提取 JSON（模型可能返回 markdown 包裹的 JSON）
     content = (content or "").strip()
@@ -627,7 +639,7 @@ def _normalize_reasoning_effort(value: str) -> str:
     if effort in ("", "auto", "default"):
         return ""
     if effort not in REASONING_EFFORT_CHOICES:
-        print(f"[VLM] 忽略未知思考强度: {value}")
+        diagnostic(f"[VLM] 忽略未知思考强度: {value}")
         return ""
     return effort
 
