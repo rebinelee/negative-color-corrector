@@ -84,8 +84,9 @@ def record_result(mode, result):
           scales=(mask.scale_r, mask.scale_g, mask.scale_b), confidence=mask.confidence,
           points=mask.neutral_points, point_scales=mask.point_scales,
           confidences=mask.point_confidences, weights=mask.point_weights,
-          warmth=result.warm_style, iterations=result.iterations,
-          final_cast=asdict(result.final_cast), warning=result.detector_warning)
+          warmth=result.warm_style, iterations=result.iterations, cast_source=result.cast_source,
+          final_cast=asdict(result.final_cast) if result.iterations and result.final_cast is not None else None,
+          warning=result.detector_warning)
 
 
 @contextmanager

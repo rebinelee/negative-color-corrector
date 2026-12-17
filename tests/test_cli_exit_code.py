@@ -10,6 +10,9 @@ from pathlib import Path
 
 from PIL import Image
 
+from core.config_manager import DebugConfig
+from core.image_io import reserve_output_paths
+
 
 class CliExitCodeTests(unittest.TestCase):
     def setUp(self):
@@ -112,6 +115,35 @@ class CliExitCodeTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b"preserve")
         for mode in ("equal", "weighted"):
             self.assertTrue((self.root / f"custom_debug_{mode}.png").exists())
+
+    def test_parallel_cli_reserves_both_outputs_before_first_save(self):
+        self.output.parent.mkdir()
+        # 父进程的 both 还在等待模型时，子进程已经跑完单版。
+        with reserve_output_paths(self.output, DebugConfig(True, "both")) as pending:
+            for mode in ("weighted", "equal"):
+                result = self.cli("good.png", "--debug", "--reference-weighting", mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(pending[mode].exists())
+                target = self.output.parent / f"good_2_debug_{mode}.png"
+                self.assertTrue(target.is_file(), result.stdout)
+                records = target.with_suffix(".log").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(json.loads(records[0])["files"][mode], target.name)
+                self.assertEqual(json.loads(records[-1])["event"], "complete")
+        self.assertFalse(list(self.output.parent.glob("*.lock")))
+
+    def test_failed_reservation_releases_lock_and_keeps_other_runs(self):
+        self.output.parent.mkdir()
+        with reserve_output_paths(self.output, DebugConfig(True, "weighted")) as first:
+            with self.assertRaisesRegex(OSError, "save failed"):
+                with reserve_output_paths(self.output, DebugConfig(True, "both")) as other:
+                    self.assertEqual(other["equal"].name, "good_2_debug_equal.png")
+                    self.assertEqual(other["weighted"].name, "good_2_debug_weighted.png")
+                    self.assertEqual(other["log"].name, "good_2_debug_both.log")
+                    raise OSError("save failed")
+            with reserve_output_paths(self.output, DebugConfig(True, "both")) as retry:
+                self.assertEqual(retry, other)
+                self.assertNotEqual(retry["weighted"], first["weighted"])
+        self.assertFalse(list(self.output.parent.iterdir()))
 
     def test_save_failure(self):
         result = self.cli("good.png", "-o", "missing/result.png")

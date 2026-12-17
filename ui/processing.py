@@ -16,7 +16,7 @@ from core import ConfigManager, Engine
 from core.debug_log import debug_session, redact_text
 from core.engine import MAX_POINT_PREVIEWS
 from core.image_io import (
-    BATCH_LIMIT, IMAGE_EXTENSIONS, load_image_with_dtype, normalize_output_filename, output_paths,
+    BATCH_LIMIT, IMAGE_EXTENSIONS, load_image_with_dtype, normalize_output_filename, reserve_output_paths,
     read_rgb, save_image,
 )
 from core.pipeline import PipelineOptions, build_correction_config
@@ -280,9 +280,11 @@ def _report(result, config) -> str:
             lines.append(f"有效点超过 {MAX_POINT_PREVIEWS} 个，仅提供综合预览。全部有效点均已参与校色。")
     if (config.vlm_api_key or config.vlm_allow_keyless) and mask.method != "vlm_gray":
         lines.append("模型未能定位中性灰，色罩分析已回退到本地算法。")
-    if config.warmth_style == "none":
+    if result.cast_source == "shared_equal":
+        lines.append("加权版沿用等权版的偏色反馈，未独立检测。")
+    elif config.warmth_style == "none":
         lines.append("风格为 none，已跳过最终偏色检测。")
-    elif result.iterations == 0:
+    elif result.iterations == 0 or cast is None:
         lines.append("迭代次数为 0，已跳过最终偏色检测。")
     else:
         lines.append(f"偏色检测 {result.iterations} 次 · {cast.cast_type} · 程度 {cast.severity:.3f}")
@@ -321,7 +323,7 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
     if debug.enabled:
         reports.append(f"Debug 开启 · 参考点 {debug.reference_weighting}")
         if debug.reference_weighting == "both":
-            reports.append("两版共用中性灰参考点、色阶和等权结果的偏色反馈。")
+            reports.append("两版共用中性灰参考点和色阶。")
     completed = 0
     if warning:
         reports.append(warning)
@@ -335,8 +337,10 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
         if progress is not None:
             progress((index - 1, len(paths)), desc=f"正在校色 {index}/{len(paths)} · {source.name}")
         try:
-            targets = output_paths(output_dir / (filename or source.name), debug, unique=True)
-            with debug_session(source, targets, config, warning, entry="web"):
+            with (
+                reserve_output_paths(output_dir / (filename or source.name), debug, unique=True) as targets,
+                debug_session(source, targets, config, warning, entry="web"),
+            ):
                 if "log" in targets:
                     reports.append(f"调试日志 · {targets['log'].name}")
                     if downloads is not None:

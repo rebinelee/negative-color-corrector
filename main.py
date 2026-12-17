@@ -24,7 +24,7 @@ from core.cast_detector import REASONING_EFFORT_CHOICES
 from core.debug_log import debug_session, redact_text
 from core.config_manager import REFERENCE_WEIGHTINGS
 from core.image_io import (
-    BATCH_LIMIT, IMAGE_EXTENSIONS, load_image, output_paths, save_image,
+    BATCH_LIMIT, IMAGE_EXTENSIONS, load_image, reserve_output_paths, save_image,
     normalize_output_filename as _normalize_output_filename,
 )
 from core.pipeline import PipelineOptions, build_correction_config
@@ -199,8 +199,10 @@ def _run_cli(args) -> int:
                 print(f"\n--- [{idx}/{total}] {os.path.basename(input_path)} ---")
 
             base = Path(args.output or _default_output(input_path, args.output_filename))
-            targets = output_paths(base, config.debug)
-            with debug_session(input_path, targets, config, warning, entry="cli"):
+            with (
+                reserve_output_paths(base, config.debug) as targets,
+                debug_session(input_path, targets, config, warning, entry="cli"),
+            ):
                 if "log" in targets:
                     print(f"[NCC] 调试日志: {targets['log']}")
                 print(f"[NCC] 加载: {input_path}")
@@ -220,9 +222,14 @@ def _run_cli(args) -> int:
                         print(f"     色罩分析: {mask.method} "
                               f"(scale R={mask.scale_r:.3f}, G={mask.scale_g:.3f}, B={mask.scale_b:.3f})")
                         print(f"     暖调: {result.warm_style}")
+                    if result.cast_source == "shared_equal":
+                        print("[NCC] 加权版沿用等权版的偏色反馈，未独立检测。")
+                    elif not is_batch and result.iterations and result.final_cast is not None:
                         print(f"     偏色检测迭代: {result.iterations} 次")
                         print(f"     最终偏色: {result.final_cast.cast_type} "
                               f"(severity={result.final_cast.severity:.3f})")
+                    elif not is_batch:
+                        print("     已跳过偏色检测。")
                     print(f"[NCC] 已保存: {targets[mode]}")
                     del result
 

@@ -406,6 +406,10 @@ class WebPipelineTests(unittest.TestCase):
         for name in ("decoded", "preprocess", "vlm_error", "rejected", "window", "levels", "feedback"):
             self.assertIn(name, events)
         equal, weighted = [e for e in entries if e["event"] == "result"]
+        for result in (equal, weighted):
+            self.assertEqual(result["cast_source"], "skipped")
+            self.assertIsNone(result["final_cast"])
+            self.assertEqual(result["iterations"], 0)
         self.assertEqual(equal["weights"], [0.5, 0.5])
         self.assertNotEqual(equal["weights"], weighted["weights"])
         self.assertEqual(weighted["confidences"], [0.9, 0.4])
@@ -476,7 +480,54 @@ class WebPipelineTests(unittest.TestCase):
                          ["night.test_debug_equal.png", "night.test_debug_weighted.png"])
         self.assertEqual(pairs[0].points, ((0.5, 0.5),))
         self.assertIn("没有权重差异", report)
+        self.assertEqual(report.count("未独立检测"), 1)
+        self.assertEqual(report.count("偏色检测 1 次"), 1)
         np.testing.assert_array_equal(read_rgb(pairs[0].target), read_rgb(pairs[1].target))
+
+    def test_both_marks_shared_feedback_without_copying_equal_diagnosis(self):
+        self.pixels[6:19, 10:23] = (150, 100, 50)
+        self.pixels[29:42, 41:54] = (50, 100, 150)
+        Image.fromarray(self.pixels).save(self.source)
+        regions = [{"center": [0.25, 0.25], "confidence": 0.9},
+                   {"center": [0.75, 0.75], "confidence": 0.1}]
+        options = PipelineOptions(debug_enabled=True, reference_weighting="both",
+                                  detector_mode="vlm_api", provider="ollama")
+        cfg, _ = build_correction_config(ConfigManager(), options)
+        cast = CastResult("ok", 0, 1, 1, "equal-only observation")
+        with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}), \
+             patch("core.cast_detector.VLModelCastDetector.detect", return_value=cast) as detect:
+            results = dict(Engine(cfg).correct_outputs(self.pixels))
+            detect.assert_called_once()
+            self.assertIs(results["equal"].final_cast, cast)
+            self.assertIsNone(results["weighted"].final_cast)
+            self.assertEqual(results["weighted"].iterations, 0)
+            self.assertEqual(results["weighted"].cast_source, "shared_equal")
+
+            batch = BatchDownloads()
+            pairs, report = correct_files([self.source], options, self.root, downloads=batch)
+            self.assertEqual(len(pairs), 2, report)
+            self.assertEqual(report.count("equal-only observation"), 1)
+            self.assertIn("未独立检测", report)
+            records = [json.loads(line) for line in Path(batch.logs[0]).read_text(encoding="utf-8").splitlines()]
+            equal, weighted = [e for e in records if e["event"] == "result"]
+            self.assertEqual(equal["cast_source"], "self")
+            self.assertEqual(equal["final_cast"]["detail"], cast.detail)
+            self.assertEqual(weighted["cast_source"], "shared_equal")
+            self.assertEqual(weighted["iterations"], 0)
+            self.assertIsNone(weighted["final_cast"])
+
+            with redirect_stdout(StringIO()) as console:
+                self.cli("--debug", "--reference-weighting", "both", "-d", "vlm_api")
+            self.assertEqual(console.getvalue().count("最终偏色"), 1)
+            self.assertIn("未独立检测", console.getvalue())
+            self.assertEqual(detect.call_count, 3)  # 引擎、Web、CLI 各一次
+
+            single, report = self.web(debug_enabled="on", reference_weighting="weighted",
+                                      detector_mode="vlm_api", provider="ollama")
+            self.assertEqual(len(single), 1, report)
+            self.assertIn("equal-only observation", report)
+            self.assertNotIn("未独立检测", report)
+            self.assertEqual(detect.call_count, 4)
 
     @unittest.skipUnless(find_spec("tifffile"), "需要 tifffile")
     def test_debug_16bit_uses_same_warmth_and_final_adjustment(self):

@@ -1,7 +1,10 @@
 """CLI 和 Web UI 共用的原图读写。只在显示预览时降到 8 位。"""
 
 import os
+from contextlib import contextmanager
+from itertools import count
 from pathlib import Path, PureWindowsPath
+from typing import Iterator
 
 import numpy as np
 from PIL import Image
@@ -149,22 +152,38 @@ def save_image(path: str, pixels: np.ndarray) -> None:
     event("saved", filename=target.name)
 
 
-def output_paths(path: Path, debug: DebugConfig, *, unique: bool = False) -> dict[str, Path]:
-    """调试导出使用同一组编号，避免重测或同名输入覆盖已有对照。"""
+@contextmanager
+def reserve_output_paths(path: Path, debug: DebugConfig, *, unique: bool = False) -> Iterator[dict[str, Path]]:
+    """调试时按文件名前缀跨进程预留整组编号，直到图片与日志全部关闭。"""
     weighting = debug.effective_weighting
     modes = ("equal", "weighted") if weighting == "both" else (weighting,)
-    index = 1
-    while True:
+    for index in count(1):
         stem = path.stem if index == 1 else f"{path.stem}_{index}"
+        if not debug.enabled:
+            target = path.with_name(stem + path.suffix)
+            if unique and target.exists():
+                continue
+            yield {"equal": target}
+            return
+
         targets = {
-            mode: path.with_name(stem + (f"_debug_{mode}" if debug.enabled else "") + path.suffix)
+            mode: path.with_name(f"{stem}_debug_{mode}{path.suffix}")
             for mode in modes
         }
-        if debug.enabled:
-            targets["log"] = path.with_name(f"{stem}{debug.file_suffix}.log")
-        if (not unique and not debug.enabled) or not any(p.exists() for p in targets.values()):
-            return targets
-        index += 1
+        targets["log"] = path.with_name(f"{stem}{debug.file_suffix}.log")
+        # both 与单版的日志名不同，但可能共用图片路径，必须用同一个锁。
+        lock = path.with_name(f".{stem}_debug.lock")
+        try:
+            lock.touch(exist_ok=False)
+        except FileExistsError:
+            continue
+        try:
+            if any(p.exists() for p in targets.values()):
+                continue
+            yield targets
+            return
+        finally:
+            lock.unlink(missing_ok=True)
 
 
 def normalize_output_filename(output_filename: str, input_path: str) -> str:

@@ -454,13 +454,14 @@ python main.py IMG308.tif -w none --debug --reference-weighting both
 
 两版共用一次 VLM 选点、同一组采样窗口和等权黑白场。若启用最终偏色检测，`both` 只检测等权结果，两版使用相同的修正量。单独运行 `weighted` 时会检测加权结果。只有一个有效点、各点权重相同或回退到本地算法时，两版图像相同。
 
-调试后缀也适用于 `--filename`、`-o` 和 Web 自定义名称。若同一目录下已有同名调试结果，两版一起编号，例如 `IMG308_2_debug_equal.tif` 和 `IMG308_2_debug_weighted.tif`。Web 可在「切换对比图片」中切换版本，打包下载保留各自的文件名。
+调试后缀也适用于 `--filename`、`-o` 和 Web 自定义名称。并行调试时，程序用临时锁文件预留整组文件名。遇到占用或同名结果时，图片和日志一起换号，例如 `IMG308_2_debug_equal.tif`、`IMG308_2_debug_weighted.tif` 和 `IMG308_2_debug_both.log`。Web 可在「切换对比图片」中切换版本，打包下载保留各自的文件名。
 
 #### 调试日志
 
 每张输入图生成一份 UTF-8 `.log` 文件，每行是一条 JSON 记录。CLI 把日志写到导出目录，Web 可单独下载或随 ZIP 打包。勾选「批量处理时同时生成 ZIP」后，即使整批图片都处理失败，只要有两份或更多日志，也会生成 ZIP。调试关闭时不写日志。
 
 - `equal` 和 `weighted` 分别生成 `IMG308_debug_equal.log` 和 `IMG308_debug_weighted.log`。`both` 共用 `IMG308_debug_both.log`，其中两条 `result` 记录分别标明模式、点位权重、参考 RGB 与通道补偿。
+- `result.cast_source` 标明偏色检测来源。`self` 表示本版独立检测，`shared_equal` 表示加权版沿用了等权版的偏色反馈，`skipped` 表示跳过检测。后两种情况下，日志中 `iterations` 为 0，`final_cast` 为 `null`。
 - 日志从读图前开始，记录时间、累计耗时、生效配置、输入尺寸与位深、缓存、模型提示词与回答、重试与回退、采样窗口误差、色阶、暖调、偏色反馈和导出结果。读图或导出失败时可查看 `failure` 记录中的错误和调用栈。
 - 日志不保存 API 密钥、请求头、图片本体或模型内部推理。文件名、模型对场景的描述和异常中的本机路径可能包含私人信息，分享前请检查。
 

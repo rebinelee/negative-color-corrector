@@ -6,7 +6,7 @@
 """
 
 from dataclasses import asdict, dataclass, field, replace
-from typing import Iterator, Optional
+from typing import Iterator, Literal, Optional
 import numpy as np
 from .debug_log import diagnostic, event, record_result
 from PIL import Image
@@ -60,11 +60,12 @@ class CorrectionResult:
     image: np.ndarray           # 校色后的 RGB 图像
     mask_info: MaskResult       # 色罩分析信息
     iterations: int             # AI反馈迭代次数
-    final_cast: CastResult      # 最终偏色检测结果
+    final_cast: Optional[CastResult]  # 复用其他版本反馈时没有独立检测结论
     warm_style: str             # 使用的暖调风格
     detector_warning: str = ""  # 检测器回退警告（非空表示降级）
     bit_depth: int = 8          # 输出位深（8 或 16）
     point_luts: tuple[np.ndarray, ...] = field(default=(), repr=False)
+    cast_source: Literal["self", "shared_equal", "skipped"] = "self"
 
 
 class Engine:
@@ -222,7 +223,7 @@ class Engine:
                 ) from e
 
         event("feedback", iterations=iters, adjustments_rgb=adjustments, warmth=applied_warmth_style,
-              shared=mode == "both")
+              shared=mode == "both" and iters > 0)
         # 输出到原始位深
         if bit_depth == 16:
             output = np.clip(img_out, 0, 65535).astype(np.uint16)
@@ -243,6 +244,7 @@ class Engine:
             detector_warning=self._detector_warning,
             bit_depth=bit_depth,
             point_luts=point_luts,
+            cast_source="self" if iters else "skipped",
         )
         if mode != "both":
             record_result(mode, result)
@@ -254,18 +256,19 @@ class Engine:
             diagnostic("[Engine] 无需差异加权，两版使用相同的校色结果")
         record_result("equal", result)
         yield "equal", result
-        if variant is None:
-            # 单点、等权重或本地回退时两版完全一致，不再请求模型。
-            record_result("weighted", result)
-            yield "weighted", result
-            return
-        diagnostic(f"[Engine] 加权色罩分析: {variant}")
-        compensated = apply_channel_compensation(comparison_input, variant, max_val=max_val)
-        del comparison_input
-        weighted = self._apply_postprocessing(compensated, bounds, adjustments, max_val)
-        del compensated
-        alternate = replace(result, mask_info=variant, image=weighted.astype(output.dtype))
-        del weighted, output, result
+        if variant is not None:
+            diagnostic(f"[Engine] 加权色罩分析: {variant}")
+            compensated = apply_channel_compensation(comparison_input, variant, max_val=max_val)
+            del comparison_input
+            weighted = self._apply_postprocessing(compensated, bounds, adjustments, max_val)
+            del compensated
+            output = weighted.astype(output.dtype)
+            del weighted
+        # 即使两版像素相同，也不能把等权检测结论当作加权版独立测得的结果。
+        alternate = replace(result, mask_info=variant or mask_info, image=output,
+                            iterations=0, final_cast=None,
+                            cast_source="shared_equal" if iters else "skipped")
+        del output, result
         record_result("weighted", alternate)
         yield "weighted", alternate
 
