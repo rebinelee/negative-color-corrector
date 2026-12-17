@@ -21,7 +21,7 @@ import argparse
 from pathlib import Path
 
 from core.cast_detector import REASONING_EFFORT_CHOICES
-from core.debug_log import debug_session
+from core.debug_log import debug_session, redact_text
 from core.config_manager import REFERENCE_WEIGHTINGS
 from core.image_io import (
     BATCH_LIMIT, IMAGE_EXTENSIONS, load_image, output_paths, save_image,
@@ -228,7 +228,8 @@ def _run_cli(args) -> int:
 
         except Exception as e:
             failed += 1
-            print(f"[NCC] 处理失败 [{idx}/{total}] {input_path}: {e}", file=sys.stderr)
+            error = redact_text(str(e), config.vlm_api_key)
+            print(f"[NCC] 处理失败 [{idx}/{total}] {input_path}: {error}", file=sys.stderr)
 
     if is_batch:
         print(f"\n{'='*50}")

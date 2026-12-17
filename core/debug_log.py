@@ -18,19 +18,26 @@ import numpy as np
 _current = ContextVar("correction_log", default=None)
 _private_field = re.compile(r"(?:api[_-]?key|authorization|token|password|image_b64|image_url)$", re.I)
 _image = re.compile(r"data:image/[^;,\s]+;base64,[a-zA-Z0-9+/=_-]+", re.I)
+# urllib3 连接异常会把主机和请求路径分开打印，例如 "with url: /v1?key=..."。
+_url_query = re.compile(r'((?:https?://|(?<![\w/])/)[^\s?"]*)\?[^\s"]+', re.I)
 _credentials = re.compile(
     r"""(?i)(bearer\s+|(?:api[_-]?key|token|password|authorization)["']?\s*[:=]\s*["']?)(?:bearer\s+)?[^&\s"',}]+"""
 )
 
 
+def redact_text(value: str, secret: str = "") -> str:
+    """日志与用户可见的诊断信息共用脱敏规则。"""
+    if secret:
+        value = value.replace(secret, "***")
+    value = _image.sub("[image omitted]", value)
+    value = re.sub(r"(https?://)[^/\s@]+@", r"\1", value, flags=re.I)
+    value = _url_query.sub(r"\1", value)
+    return _credentials.sub(r"\1***", value)
+
+
 def _clean(value, secret):
     if isinstance(value, str):
-        if secret:
-            value = value.replace(secret, "***")
-        value = _image.sub("[image omitted]", value)
-        value = re.sub(r"(https?://)[^/\s@]+@", r"\1", value)
-        value = re.sub(r"(https?://[^\s?]+)\?[^\s]+", r"\1", value)
-        return _credentials.sub(r"\1***", value)
+        return redact_text(value, secret)
     if isinstance(value, dict):
         return {
             key: ("***" if _private_field.search(key) else _clean(v, secret))
@@ -58,7 +65,7 @@ def event(name, **fields):
 def diagnostic(message):
     """保留原有控制台输出，同时记录重试、降级、缓存等诊断消息。"""
     active = _current.get()
-    print(_clean(message, active[1]) if active else message)
+    print(redact_text(message, active[1] if active else ""))
     event("message", text=message)
 
 

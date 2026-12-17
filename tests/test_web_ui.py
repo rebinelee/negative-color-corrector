@@ -4,7 +4,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from importlib.util import find_spec
 from io import StringIO
 from pathlib import Path
@@ -12,6 +12,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 import numpy as np
+import requests
 from PIL import Image, ImageOps
 
 from core import CastResult, ConfigManager, Engine
@@ -409,6 +410,45 @@ class WebPipelineTests(unittest.TestCase):
         self.assertNotEqual(equal["weights"], weighted["weights"])
         self.assertEqual(weighted["confidences"], [0.9, 0.4])
         self.assertEqual(equal["points"], weighted["points"])
+
+    def test_vlm_connection_error_redacts_query_in_log_and_report(self):
+        # urllib3 的连接失败消息通常只包含请求路径，密钥也可能与 Authorization 不同。
+        self.post.side_effect = requests.ConnectionError(
+            "Max retries exceeded with url: /v1?key=privatequery&sig=othersecret/chat/completions "
+            "(Caused by NewConnectionError)"
+        )
+        for enabled in (False, True):
+            logs = []
+            options = PipelineOptions(detector_mode="vlm_api", provider="custom",
+                                      api_base="https://example.invalid/v1?key=privatequery&sig=othersecret",
+                                      api_key="header-secret", debug_enabled=enabled)
+            with self.subTest(debug=enabled), redirect_stdout(StringIO()) as console:
+                pairs, report = correct_files([self.source], options, self.root, debug_logs=logs)
+                self.assertFalse(pairs)
+                self.assertEqual(len(logs), int(enabled))
+                text = Path(logs[0]).read_text(encoding="utf-8") if enabled else ""
+                if enabled:
+                    records = [json.loads(line) for line in text.splitlines()]
+                    self.assertTrue({"vlm_error", "mask_error", "message", "failure"} <=
+                                    {record["event"] for record in records})
+                    self.assertIn("ConnectionError", records[-1]["traceback"])
+                for output in (text, console.getvalue(), report):
+                    self.assertNotIn("privatequery", output)
+                    self.assertNotIn("othersecret", output)
+                self.assertIn("Max retries exceeded with url: /v1", report)
+                self.assertIn("NewConnectionError", report)
+
+    def test_cli_redacts_queries_on_connection_failure(self):
+        self.post.side_effect = requests.ConnectionError(
+            "POST https://example.invalid/v1?sig=firstsecret failed at /?key=secondsecret"
+        )
+        with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+            with self.assertRaises(SystemExit) as error:
+                self.cli("--debug", "-d", "vlm_api", "--provider", "ollama")
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("POST https://example.invalid/v1 failed at /", stderr.getvalue())
+        for secret in ("firstsecret", "secondsecret"):
+            self.assertNotIn(secret, stdout.getvalue() + stderr.getvalue())
 
     def test_debug_log_download_even_when_no_image_can_be_exported(self):
         broken = self.root / "bad.png"

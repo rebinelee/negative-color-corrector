@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from core import ConfigManager, Engine
-from core.debug_log import debug_session
+from core.debug_log import debug_session, redact_text
 from core.engine import MAX_POINT_PREVIEWS
 from core.image_io import (
     BATCH_LIMIT, IMAGE_EXTENSIONS, load_image_with_dtype, normalize_output_filename, output_paths,
@@ -356,7 +356,4 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
         except Exception as exc:
             reports.append(f"\n{index}. {source.name} · 校色失败\n{exc}")
     report = f"完成 {completed}/{len(paths)} 张 · 导出 {len(pairs)} 份 · " + "\n".join(reports)
-    # 服务端错误或模型文本可能回显请求中的密钥。
-    if config.vlm_api_key:
-        report = report.replace(config.vlm_api_key, "***")
-    return pairs, report
+    return pairs, redact_text(report, config.vlm_api_key)
