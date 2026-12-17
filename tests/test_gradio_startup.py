@@ -1,6 +1,7 @@
 """使用 tests/requirements-gradio-min.txt 验证最低版本，纯 CLI 环境跳过。"""
 
 import asyncio
+import json
 import os
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import patch
 from urllib.request import ProxyHandler, build_opener
+from zipfile import ZipFile
 
 import numpy as np
 from PIL import Image
@@ -21,6 +23,56 @@ from ui.processing import PointPreviews, PreviewPair, correct_files
 
 @unittest.skipUnless(find_spec("gradio"), "未安装可选的 Gradio 依赖")
 class GradioStartupTests(unittest.TestCase):
+    def test_failed_batch_offers_zip_and_individual_debug_logs(self):
+        import gradio as gr
+        from gradio.state_holder import SessionState
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "GRADIO_ANALYTICS_ENABLED": "False", "GRADIO_TEMP_DIR": folder,
+            "NCC_CONFIG_PATH": str(Path(folder) / "config.json5"),
+        }):
+            Path(folder, "config.json5").write_text(
+                '{detector:{mode:"heuristic",provider:"ollama"},debug:{enabled:true,reference_weighting:"both"}}')
+            payload = []
+            for name in ("a.png", "b.png"):
+                path = Path(folder, name)
+                size = path.write_bytes(b"invalid PNG")
+                payload.append({"path": str(path), "size": size, "meta": {"_type": "gradio.FileData"}})
+
+            demo = build_demo()
+            files = next(c for c in demo.blocks.values() if isinstance(c, gr.File) and c.interactive)
+            controls = {getattr(c, "label", None): c for c in demo.blocks.values()}
+            run = next(c for c in demo.blocks.values() if isinstance(c, gr.Button) and c.value == "开始校色")
+            deps = demo.config["dependencies"]
+            event = next(i for i, d in enumerate(deps) if d["targets"] and d["targets"][0][0] == run._id)
+
+            async def check():
+                state = SessionState(demo)
+                for bundle, override in ((True, None), (True, "weighted"), (False, None)):
+                    with self.subTest(bundle=bundle, override=override):
+                        values = {files._id: payload, controls["批量处理时同时生成 ZIP"]._id: bundle,
+                                  controls["参考点合并方式"]._id: override}
+                        inputs = [values.get(i) for i in deps[event]["inputs"]]
+                        result = await demo.process_api(event, inputs, state=state)
+                        data = result["data"]
+                        self.assertIn("完成 0/2 张", data[8])
+                        paths = [Path(item["path"]) for item in data[7]["value"]]
+                        mode = override or "both"
+                        names = [f"{stem}_debug_{mode}.log" for stem in ("a", "b")]
+                        if bundle:
+                            archive = paths.pop(0)
+                            self.assertEqual(archive.name, f"校色结果_debug_{mode}.zip")
+                            with ZipFile(archive) as zipped:
+                                self.assertEqual(zipped.namelist(), names)
+                                for log in paths:
+                                    self.assertEqual(zipped.read(log.name), log.read_bytes())
+                        self.assertEqual([p.name for p in paths], names)
+                        for log in paths:
+                            last = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
+                            self.assertEqual(last["event"], "failure")
+
+            asyncio.run(check())
+
     def test_repeated_upload_waits_for_cache_before_preview_and_correction(self):
         import gradio as gr
         from gradio.state_holder import SessionState

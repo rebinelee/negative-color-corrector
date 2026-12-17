@@ -458,7 +458,7 @@ python main.py IMG308.tif -w none --debug --reference-weighting both
 
 #### 调试日志
 
-每张输入图生成一份 UTF-8 `.log` 文件，每行是一条 JSON 记录。CLI 把日志写到导出目录，Web 可单独下载或随 ZIP 打包。调试关闭时不写日志。
+每张输入图生成一份 UTF-8 `.log` 文件，每行是一条 JSON 记录。CLI 把日志写到导出目录，Web 可单独下载或随 ZIP 打包。勾选「批量处理时同时生成 ZIP」后，即使整批图片都处理失败，只要有两份或更多日志，也会生成 ZIP。调试关闭时不写日志。
 
 - `equal` 和 `weighted` 分别生成 `IMG308_debug_equal.log` 和 `IMG308_debug_weighted.log`。`both` 共用 `IMG308_debug_both.log`，其中两条 `result` 记录分别标明模式、点位权重、参考 RGB 与通道补偿。
 - 日志从读图前开始，记录时间、累计耗时、生效配置、输入尺寸与位深、缓存、模型提示词与回答、重试与回退、采样窗口误差、色阶、暖调、偏色反馈和导出结果。读图或导出失败时可查看 `failure` 记录中的错误和调用栈。

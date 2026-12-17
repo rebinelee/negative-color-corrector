@@ -21,7 +21,7 @@ from core.model_provider import PROVIDERS
 from core.pipeline import PipelineOptions, build_correction_config
 from main import main
 from ui.app import INHERIT, _compare, _config_summary, _options
-from ui.processing import PointPreviews, Upload, correct_files, package_outputs, preview
+from ui.processing import BatchDownloads, PointPreviews, Upload, correct_files, package_outputs, preview
 
 
 class WebPipelineTests(unittest.TestCase):
@@ -348,19 +348,19 @@ class WebPipelineTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), saved)
 
     def test_debug_batch_duplicate_names_and_archive(self):
-        logs = []
+        batch = BatchDownloads()
         pairs, report = correct_files([self.source, self.source], PipelineOptions(debug_enabled=True, reference_weighting="both"),
-                                      self.root, debug_logs=logs)
+                                      self.root, downloads=batch)
         self.assertIn("完成 2/2 张", report)
         names = ["scan_debug_equal.png", "scan_debug_weighted.png",
                  "scan_2_debug_equal.png", "scan_2_debug_weighted.png"]
         self.assertEqual([Path(p.target).name for p in pairs], names)
-        self.assertEqual([Path(path).name for path in logs],
+        self.assertEqual([Path(path).name for path in batch.logs],
                          ["scan_debug_both.log", "scan_2_debug_both.log"])
-        archive = package_outputs([p.target for p in pairs] + logs, pairs[0].debug_suffix)
+        archive = package_outputs([p.target for p in pairs] + batch.logs, batch.debug_suffix)
         self.assertEqual(Path(archive).name, "校色结果_debug_both.zip")
         with ZipFile(archive) as bundle:
-            self.assertEqual(bundle.namelist(), names + [Path(path).name for path in logs])
+            self.assertEqual(bundle.namelist(), names + [Path(path).name for path in batch.logs])
             self.assertEqual(bundle.read(names[0]), bundle.read(names[1]))
 
     def test_debug_log_records_model_retry_samples_and_exports_without_secrets(self):
@@ -384,12 +384,12 @@ class WebPipelineTests(unittest.TestCase):
                 "content": json.dumps(data, ensure_ascii=False), "reasoning": "private-reasoning",
             }}]},
         ]
-        logs = []
+        batch = BatchDownloads()
         pairs, report = correct_files([self.source], PipelineOptions(debug_enabled=True, reference_weighting="both"),
-                                      self.root, debug_logs=logs)
+                                      self.root, downloads=batch)
         self.assertEqual(len(pairs), 2, report)
-        self.assertEqual(len(logs), 1)
-        text = Path(logs[0]).read_text(encoding="utf-8")
+        self.assertEqual(len(batch.logs), 1)
+        text = Path(batch.logs[0]).read_text(encoding="utf-8")
         for forbidden in (secret, "privatequery", "private-reasoning", "YWJjZA==",
                           "data:image/", "Authorization", "vlm_api_key"):
             self.assertNotIn(forbidden, text)
@@ -418,15 +418,15 @@ class WebPipelineTests(unittest.TestCase):
             "(Caused by NewConnectionError)"
         )
         for enabled in (False, True):
-            logs = []
+            batch = BatchDownloads()
             options = PipelineOptions(detector_mode="vlm_api", provider="custom",
                                       api_base="https://example.invalid/v1?key=privatequery&sig=othersecret",
                                       api_key="header-secret", debug_enabled=enabled)
             with self.subTest(debug=enabled), redirect_stdout(StringIO()) as console:
-                pairs, report = correct_files([self.source], options, self.root, debug_logs=logs)
+                pairs, report = correct_files([self.source], options, self.root, downloads=batch)
                 self.assertFalse(pairs)
-                self.assertEqual(len(logs), int(enabled))
-                text = Path(logs[0]).read_text(encoding="utf-8") if enabled else ""
+                self.assertEqual(len(batch.logs), int(enabled))
+                text = Path(batch.logs[0]).read_text(encoding="utf-8") if enabled else ""
                 if enabled:
                     records = [json.loads(line) for line in text.splitlines()]
                     self.assertTrue({"vlm_error", "mask_error", "message", "failure"} <=
@@ -453,17 +453,19 @@ class WebPipelineTests(unittest.TestCase):
     def test_debug_log_download_even_when_no_image_can_be_exported(self):
         broken = self.root / "bad.png"
         broken.write_bytes(b"bad image")
-        logs = []
+        batch = BatchDownloads()
         pairs, report = correct_files([broken], PipelineOptions(debug_enabled=True, reference_weighting="weighted"),
-                                      self.root, debug_logs=logs)
+                                      self.root, downloads=batch)
         self.assertFalse(pairs)
         self.assertIn("bad_debug_weighted.log", report)
-        self.assertEqual(len(logs), 1)
-        last = json.loads(Path(logs[0]).read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(len(batch.logs), 1)
+        last = json.loads(Path(batch.logs[0]).read_text(encoding="utf-8").splitlines()[-1])
         self.assertEqual(last["event"], "failure")
         self.assertIn("traceback", last)
-        correct_files([self.source], PipelineOptions(), self.root, debug_logs=logs)
-        self.assertEqual(len(logs), 1)
+        normal = BatchDownloads()
+        correct_files([self.source], PipelineOptions(), self.root, downloads=normal)
+        self.assertFalse(normal.logs)
+        self.assertEqual(normal.debug_suffix, "")
 
     def test_debug_single_point_shares_final_vlm_call(self):
         pairs, report = correct_files([self.source], PipelineOptions(

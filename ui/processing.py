@@ -59,6 +59,12 @@ class PreviewPair(NamedTuple):
     points: tuple[tuple[float, float], ...]
     point_luts: tuple[np.ndarray, ...]
     combined_preview: str
+
+
+@dataclass
+class BatchDownloads:
+    """本批次的下载信息，即使没有成功导出的图片也要保留日志和命名配置。"""
+    logs: list[str] = field(default_factory=list)
     debug_suffix: str = ""
 
 
@@ -243,7 +249,7 @@ def _draw_markers(image, layout, selected=0, hit_at=None):
 
 
 def package_outputs(outputs: list[str], debug_suffix: str = "") -> str:
-    """只打包本批成功导出的文件，保留原文件供单独下载和对比。"""
+    """打包本批的图片和日志，保留各文件供单独下载。"""
     archive = Path(outputs[0]).with_name(f"校色结果{debug_suffix}.zip")
     try:
         with ZipFile(archive, "w") as bundle:
@@ -287,7 +293,8 @@ def _report(result, config) -> str:
     return "\n".join(lines)
 
 
-def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progress=None, *, debug_logs=None):
+def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progress=None, *,
+                  downloads: BatchDownloads | None = None):
     """返回每张图的原路径、导出路径、中性灰坐标及批次报告。"""
     if not paths:
         return [], "请先上传图片。"
@@ -309,6 +316,8 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
     film = "负片" if config.film_type == "negative" else "正片"
     reports = [f"{film} · 色阶裁剪 {config.levels_percentile:g}% · 检测模式 {config.detector_mode}"]
     debug = config.debug
+    if downloads is not None:
+        downloads.debug_suffix = debug.file_suffix
     if debug.enabled:
         reports.append(f"Debug 开启 · 参考点 {debug.reference_weighting}")
         if debug.reference_weighting == "both":
@@ -330,8 +339,8 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
             with debug_session(source, targets, config, warning, entry="web"):
                 if "log" in targets:
                     reports.append(f"调试日志 · {targets['log'].name}")
-                    if debug_logs is not None:
-                        debug_logs.append(str(targets["log"]))
+                    if downloads is not None:
+                        downloads.logs.append(str(targets["log"]))
                 if source.suffix.lower() not in IMAGE_EXTENSIONS:
                     raise ValueError("不支持的图片格式")
                 image, source_dtype = load_image_with_dtype(_ready_path(path))
@@ -350,7 +359,7 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
                     if mode == "equal" and debug.effective_weighting == "both" and result.mask_info.weighted_variant is None:
                         reports.append("没有权重差异，两版使用相同的校色结果。")
                     pairs.append(PreviewPair(str(source), str(target), result.mask_info.neutral_points,
-                                             result.point_luts, str(combined_preview), debug.file_suffix))
+                                             result.point_luts, str(combined_preview)))
                     del result
             completed += 1
         except Exception as exc:

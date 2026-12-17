@@ -11,7 +11,7 @@ from core.cast_detector import REASONING_EFFORT_CHOICES
 from core.engine import MAX_FEEDBACK_ITERATIONS
 from core.image_io import BATCH_LIMIT, IMAGE_EXTENSIONS
 from core.pipeline import PipelineOptions, build_correction_config
-from ui.processing import PointPreviews, compare_previews, correct_files, package_outputs, preview
+from ui.processing import BatchDownloads, PointPreviews, compare_previews, correct_files, package_outputs, preview
 
 
 INHERIT = "__config__"
@@ -329,12 +329,12 @@ def build_demo():
             return select_point(targets, request)
 
         def submit(data, progress=gr.Progress()):
-            debug_logs = []
+            batch = BatchDownloads()
             try:
                 options = _options({name: data[field] for name, field in controls.items()})
                 results, status = correct_files(
                     _images(data[files]), options, downloads.GRADIO_CACHE, data[filename], progress,
-                    debug_logs=debug_logs,
+                    downloads=batch,
                 )
             except (OSError, ValueError) as exc:
                 results, status = [], f"无法开始校色。{exc}"
@@ -343,12 +343,12 @@ def build_demo():
             original, corrected, selector, targets, key = select_image(results, 0)
             if not results:
                 original = show_files(data[files])[1]
-            outputs.extend(debug_logs)
-            if data[bundle] and results and len(outputs) > 1:
+            outputs.extend(batch.logs)
+            if data[bundle] and len(outputs) > 1:
                 try:
-                    outputs.insert(0, package_outputs(outputs, results[0].debug_suffix))
+                    outputs.insert(0, package_outputs(outputs, batch.debug_suffix))
                 except OSError:
-                    status += "\nZIP 打包失败，请检查磁盘空间。仍可单独下载结果。"
+                    status += "\nZIP 打包失败，请检查磁盘空间。仍可单独下载各文件。"
             return (
                 results, original, corrected,
                 gr.Dropdown(choices=choices, value=0 if choices else None, visible=len(choices) > 1),
