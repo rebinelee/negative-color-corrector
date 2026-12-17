@@ -11,6 +11,7 @@ import numpy as np
 from .debug_log import diagnostic, event, record_result
 from PIL import Image
 
+from .config_manager import DebugConfig
 from .invert import invert
 from .mask_analyzer import analyze_mask, MaskResult
 from .channel_comp import apply_channel_compensation, manual_compensation
@@ -27,7 +28,6 @@ from .cache import (
 MAX_FEEDBACK_ITERATIONS = 10
 # VLM 约定返回 1–3 个点。仅限制预览查找表的分配，综合校色仍使用全部有效点。
 MAX_POINT_PREVIEWS = 3
-DEBUG_MODES = ("off", "equal", "weighted", "both")
 
 
 @dataclass
@@ -48,11 +48,9 @@ class CorrectionConfig:
     vlm_reasoning_effort: str = "auto"
     vlm_allow_keyless: bool = False
     vlm_timeout: int = 30
-    debug_mode: str = "off"
+    debug: DebugConfig = field(default_factory=DebugConfig)
 
     def __post_init__(self):
-        if self.debug_mode not in DEBUG_MODES:
-            raise ValueError("Debug 模式必须是 off、equal、weighted 或 both")
         self.max_iterations = max(0, min(self.max_iterations, MAX_FEEDBACK_ITERATIONS))
 
 
@@ -107,7 +105,7 @@ class Engine:
         self, image: np.ndarray, *, point_previews: bool = False,
     ) -> Iterator[tuple[str, CorrectionResult]]:
         """逐个返回导出模式与结果。对照组共享选点、色阶和偏色反馈。"""
-        mode = self.config.debug_mode
+        mode = self.config.debug.effective_weighting
         # 检测输入位深，保持在原始范围处理
         if image.dtype == np.uint16 or (image.dtype == np.float32 and image.max() > 255):
             max_val = 65535.0
@@ -158,7 +156,7 @@ class Engine:
                 "levels_percentile": self.config.levels_percentile,
                 "photo_key": photo_key,
                 "cached_preprocessed_jpeg": cached_preprocessed_jpeg,
-                "debug_mode": mode,
+                "reference_weighting": mode,
             }
         mask_info = analyze_mask(img, vlm_config=vlm_cfg)
         diagnostic(f"[Engine] 色罩分析: {mask_info}")

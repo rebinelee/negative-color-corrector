@@ -59,7 +59,7 @@ class PreviewPair(NamedTuple):
     points: tuple[tuple[float, float], ...]
     point_luts: tuple[np.ndarray, ...]
     combined_preview: str
-    debug_mode: str = "off"
+    debug_suffix: str = ""
 
 
 def _thumbnail(pixels: np.ndarray) -> Image.Image:
@@ -242,10 +242,9 @@ def _draw_markers(image, layout, selected=0, hit_at=None):
             draw.ellipse((x-r, y-r, x+r, y+r), outline=color, width=stroke)
 
 
-def package_outputs(outputs: list[str], debug_mode: str = "off") -> str:
+def package_outputs(outputs: list[str], debug_suffix: str = "") -> str:
     """只打包本批成功导出的文件，保留原文件供单独下载和对比。"""
-    suffix = "" if debug_mode == "off" else f"_debug_{debug_mode}"
-    archive = Path(outputs[0]).with_name(f"校色结果{suffix}.zip")
+    archive = Path(outputs[0]).with_name(f"校色结果{debug_suffix}.zip")
     try:
         with ZipFile(archive, "w") as bundle:
             for path in outputs:
@@ -309,10 +308,11 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
     pairs = []
     film = "负片" if config.film_type == "negative" else "正片"
     reports = [f"{film} · 色阶裁剪 {config.levels_percentile:g}% · 检测模式 {config.detector_mode}"]
-    if config.debug_mode == "both":
-        reports.append("Debug · 两版共用中性灰参考点、色阶和等权结果的偏色反馈。")
-    elif config.debug_mode != "off":
-        reports.append(f"Debug · {config.debug_mode}")
+    debug = config.debug
+    if debug.enabled:
+        reports.append(f"Debug 开启 · 参考点 {debug.reference_weighting}")
+        if debug.reference_weighting == "both":
+            reports.append("两版共用中性灰参考点、色阶和等权结果的偏色反馈。")
     completed = 0
     if warning:
         reports.append(warning)
@@ -326,7 +326,7 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
         if progress is not None:
             progress((index - 1, len(paths)), desc=f"正在校色 {index}/{len(paths)} · {source.name}")
         try:
-            targets = output_paths(output_dir / (filename or source.name), config.debug_mode, unique=True)
+            targets = output_paths(output_dir / (filename or source.name), debug, unique=True)
             with debug_session(source, targets, config, warning, entry="web"):
                 if "log" in targets:
                     reports.append(f"调试日志 · {targets['log'].name}")
@@ -347,10 +347,10 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
                         _thumbnail(result.image).save(combined_preview)
                     save_image(target, result.image)
                     reports.append(f"\n{index}. {target.name}\n{_report(result, config)}")
-                    if mode == "equal" and config.debug_mode == "both" and result.mask_info.weighted_variant is None:
+                    if mode == "equal" and debug.effective_weighting == "both" and result.mask_info.weighted_variant is None:
                         reports.append("没有权重差异，两版使用相同的校色结果。")
                     pairs.append(PreviewPair(str(source), str(target), result.mask_info.neutral_points,
-                                             result.point_luts, str(combined_preview), config.debug_mode))
+                                             result.point_luts, str(combined_preview), debug.file_suffix))
                     del result
             completed += 1
         except Exception as exc:

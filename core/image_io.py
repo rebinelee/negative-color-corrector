@@ -6,6 +6,7 @@ from pathlib import Path, PureWindowsPath
 import numpy as np
 from PIL import Image
 
+from .config_manager import DebugConfig
 from .debug_log import event, record_input
 
 BATCH_LIMIT = 40
@@ -148,19 +149,20 @@ def save_image(path: str, pixels: np.ndarray) -> None:
     event("saved", filename=target.name)
 
 
-def output_paths(path: Path, debug_mode: str, *, unique: bool = False) -> dict[str, Path]:
+def output_paths(path: Path, debug: DebugConfig, *, unique: bool = False) -> dict[str, Path]:
     """调试导出使用同一组编号，避免重测或同名输入覆盖已有对照。"""
-    modes = ("equal", "weighted") if debug_mode == "both" else (debug_mode,)
+    weighting = debug.effective_weighting
+    modes = ("equal", "weighted") if weighting == "both" else (weighting,)
     index = 1
     while True:
         stem = path.stem if index == 1 else f"{path.stem}_{index}"
         targets = {
-            mode: path.with_name(stem + (f"_debug_{mode}" if mode != "off" else "") + path.suffix)
+            mode: path.with_name(stem + (f"_debug_{mode}" if debug.enabled else "") + path.suffix)
             for mode in modes
         }
-        if debug_mode != "off":
-            targets["log"] = path.with_name(f"{stem}_debug_{debug_mode}.log")
-        if (not unique and debug_mode == "off") or not any(p.exists() for p in targets.values()):
+        if debug.enabled:
+            targets["log"] = path.with_name(f"{stem}{debug.file_suffix}.log")
+        if (not unique and not debug.enabled) or not any(p.exists() for p in targets.values()):
             return targets
         index += 1
 

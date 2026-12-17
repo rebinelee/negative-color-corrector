@@ -111,8 +111,9 @@ def _options(values: dict) -> PipelineOptions:
         overrides[name] = value
     if overrides.pop("default_base", False):
         overrides.setdefault("api_base", "")
-    if "warmth_enabled" in overrides:
-        overrides["warmth_enabled"] = overrides["warmth_enabled"] == "on"
+    for name in ("warmth_enabled", "debug_enabled"):
+        if name in overrides:
+            overrides[name] = overrides[name] == "on"
     return PipelineOptions(**overrides)
 
 
@@ -130,8 +131,8 @@ def _config_summary() -> str:
         detail = (f"风格 {cfg.warmth_style}　·　最多迭代 {cfg.max_iterations} 次　·　"
                   f"偏色容忍度 {cfg.cast_threshold:g}　·　思考强度 {cfg.vlm_reasoning_effort}　·　"
                   f"模型请求超时 {cfg.vlm_timeout} 秒")
-        if cfg.debug_mode != "off":
-            summary += f"　/　Debug {cfg.debug_mode}"
+        if cfg.debug.enabled:
+            summary += f"　/　Debug 开启 · 参考点 {cfg.debug.reference_weighting}"
         if warning:
             summary += f"　{warning}"
     except (OSError, ValueError, TypeError) as exc:
@@ -200,11 +201,12 @@ def _controls(gr):
         with gr.Row():
             choice("reasoning_effort", "思考强度", REASONING_EFFORT_CHOICES)
             number("timeout")
-    with gr.Accordion("Debug · 中性灰参考点", open=False):
-        choice("debug_mode", "参考点合并方式", [
-            ("关闭（等权，原文件名）", "off"),
+    with gr.Accordion("Debug", open=False):
+        choice("debug_enabled", "Debug 总开关", [("开启", "on"), ("关闭", "off")],
+               info="开启后文件名标记配置，每张原图附带完整日志，包含模型回答。关闭后忽略所有调试选项。")
+        choice("reference_weighting", "参考点合并方式", [
             ("等权", "equal"), ("加权", "weighted"), ("同时导出两版", "both"),
-        ], info="调试时每张原图附带一份 .log 日志，包含模型回答。两版共用选点、色阶和偏色反馈。")
+        ], info="仅 Debug 开启时生效，默认等权。导出两版时共用选点、色阶和偏色反馈。")
     return controls
 
 
@@ -344,7 +346,7 @@ def build_demo():
             outputs.extend(debug_logs)
             if data[bundle] and results and len(outputs) > 1:
                 try:
-                    outputs.insert(0, package_outputs(outputs, results[0].debug_mode))
+                    outputs.insert(0, package_outputs(outputs, results[0].debug_suffix))
                 except OSError:
                     status += "\nZIP 打包失败，请检查磁盘空间。仍可单独下载结果。"
             return (

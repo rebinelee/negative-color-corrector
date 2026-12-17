@@ -291,7 +291,7 @@ Return 1-3 credible regions. Return {"regions": []} only when no credible
         confidences = tuple(_region_confidence(r.get("confidence")) for r in valid_regions)
         confidence, weights = _reference_weights(confidences, errors)
         equal_rgb = np.mean(samples, axis=0)
-        mode = vlm_config.get("debug_mode", "off")
+        mode = vlm_config.get("reference_weighting", "equal")
         descs = [r["description"] for r in valid_regions if isinstance(r.get("description"), str)]
         points = tuple((float(r["center"][0]), float(r["center"][1])) for r in valid_regions)
         scales = tuple(_reference_scales(sample) for sample in samples)

@@ -174,7 +174,7 @@ class MaskAnalyzerTests(unittest.TestCase):
             {"center": [0.75, 0.5], "confidence": 0.75},
         ]
         with patch.object(mask_analyzer, "_request_vlm_json", return_value={"regions": regions}):
-            mask = mask_analyzer._vlm_find_neutral_gray(image, {"debug_mode": "weighted"})
+            mask = mask_analyzer._vlm_find_neutral_gray(image, {"reference_weighting": "weighted"})
         self.assertEqual(mask.neutral_points, ((0.25, 0.5), (0.75, 0.5)))
         self.assertEqual(mask.point_confidences, (0.25, 0.75))
         self.assertEqual(mask.point_weights, (0.25, 0.75))
@@ -187,7 +187,7 @@ class MaskAnalyzerTests(unittest.TestCase):
         image[::2, 20:] = 130
         regions = [{"center": [x, 0.5], "confidence": 0.9} for x in (0.25, 0.75)]
         with patch.object(mask_analyzer, "_request_vlm_json", return_value={"regions": regions}):
-            mask = mask_analyzer._vlm_find_neutral_gray(image, {"debug_mode": "weighted"})
+            mask = mask_analyzer._vlm_find_neutral_gray(image, {"reference_weighting": "weighted"})
         self.assertGreater(mask.point_weights[0], mask.point_weights[1])
         self.assertAlmostEqual(sum(mask.point_weights), 1.0)
 

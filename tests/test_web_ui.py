@@ -300,7 +300,7 @@ class WebPipelineTests(unittest.TestCase):
                        {"center": [0.75, 0.75], "confidence": 1 - score}]
             with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}):
                 pairs, report = self.web(detector_mode="vlm_api", provider="ollama",
-                                         warmth_style="none", debug_mode="weighted")
+                                         warmth_style="none", debug_enabled="on", reference_weighting="weighted")
             self.assertIn(f"参考点 1 · 置信度 {score:.2f} · 综合权重 {score:.1%}", report)
             outputs.append((read_rgb(pairs[0].target), pairs[0].point_luts))
         (first, luts_a), (second, luts_b) = outputs
@@ -322,7 +322,7 @@ class WebPipelineTests(unittest.TestCase):
         }""", encoding="utf-8")
         saved = self.config.read_bytes()
         with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}) as locate:
-            pairs, report = self.web(debug_mode=INHERIT)
+            pairs, report = self.web(debug_enabled=INHERIT, reference_weighting=INHERIT)
             locate.assert_called_once()
             self.assertIn("完成 1/1 张", report)
             self.assertIn("综合权重 50.0%", report)
@@ -333,22 +333,22 @@ class WebPipelineTests(unittest.TestCase):
             self.assertNotEqual(pairs[0].combined_preview, pairs[1].combined_preview)
             self.assertFalse(np.array_equal(read_rgb(pairs[0].target), read_rgb(pairs[1].target)))
             for i, mode in enumerate(("equal", "weighted")):
-                single, _ = self.web(debug_mode=mode)
+                single, _ = self.web(reference_weighting=mode)
                 self.assertEqual(len(single), 1)
                 expected = read_rgb(single[0].target)
                 np.testing.assert_array_equal(read_rgb(pairs[i].target), expected)
                 np.testing.assert_array_equal(_compare(pairs, i)[1], expected)
-            normal, _ = self.web(debug_mode="off")
+            normal, _ = self.web(debug_enabled="off")
             self.assertEqual(Path(normal[0].target).name, "scan.png")
             np.testing.assert_array_equal(read_rgb(normal[0].target), read_rgb(pairs[0].target))
-            self.cli("--debug", "weighted")
+            self.cli("--reference-weighting", "weighted")
             np.testing.assert_array_equal(read_rgb(self.root / "cli_debug_weighted.png"),
                                           read_rgb(pairs[1].target))
         self.assertEqual(self.config.read_bytes(), saved)
 
     def test_debug_batch_duplicate_names_and_archive(self):
         logs = []
-        pairs, report = correct_files([self.source, self.source], PipelineOptions(debug_mode="both"),
+        pairs, report = correct_files([self.source, self.source], PipelineOptions(debug_enabled=True, reference_weighting="both"),
                                       self.root, debug_logs=logs)
         self.assertIn("完成 2/2 张", report)
         names = ["scan_debug_equal.png", "scan_debug_weighted.png",
@@ -356,7 +356,7 @@ class WebPipelineTests(unittest.TestCase):
         self.assertEqual([Path(p.target).name for p in pairs], names)
         self.assertEqual([Path(path).name for path in logs],
                          ["scan_debug_both.log", "scan_2_debug_both.log"])
-        archive = package_outputs([p.target for p in pairs] + logs, pairs[0].debug_mode)
+        archive = package_outputs([p.target for p in pairs] + logs, pairs[0].debug_suffix)
         self.assertEqual(Path(archive).name, "校色结果_debug_both.zip")
         with ZipFile(archive) as bundle:
             self.assertEqual(bundle.namelist(), names + [Path(path).name for path in logs])
@@ -384,7 +384,7 @@ class WebPipelineTests(unittest.TestCase):
             }}]},
         ]
         logs = []
-        pairs, report = correct_files([self.source], PipelineOptions(debug_mode="both"),
+        pairs, report = correct_files([self.source], PipelineOptions(debug_enabled=True, reference_weighting="both"),
                                       self.root, debug_logs=logs)
         self.assertEqual(len(pairs), 2, report)
         self.assertEqual(len(logs), 1)
@@ -414,7 +414,7 @@ class WebPipelineTests(unittest.TestCase):
         broken = self.root / "bad.png"
         broken.write_bytes(b"bad image")
         logs = []
-        pairs, report = correct_files([broken], PipelineOptions(debug_mode="weighted"),
+        pairs, report = correct_files([broken], PipelineOptions(debug_enabled=True, reference_weighting="weighted"),
                                       self.root, debug_logs=logs)
         self.assertFalse(pairs)
         self.assertIn("bad_debug_weighted.log", report)
@@ -427,7 +427,7 @@ class WebPipelineTests(unittest.TestCase):
 
     def test_debug_single_point_shares_final_vlm_call(self):
         pairs, report = correct_files([self.source], PipelineOptions(
-            debug_mode="both", detector_mode="vlm_api", provider="ollama",
+            debug_enabled=True, reference_weighting="both", detector_mode="vlm_api", provider="ollama",
         ), self.root, filename="night.test.png")
         self.assertEqual(self.post.call_count, 2, report)
         self.assertEqual([Path(p.target).name for p in pairs],
@@ -451,12 +451,12 @@ class WebPipelineTests(unittest.TestCase):
                    return_value=CastResult("blue", 0.6, 1, 0.4)) as detect:
             options = dict(detector_mode="vlm_api", provider="ollama", film_type="negative",
                            warmth_enabled="on", warmth_style="natural")
-            pairs, report = self.web(debug_mode="both", **options)
+            pairs, report = self.web(debug_enabled="on", reference_weighting="both", **options)
             self.assertEqual(len(pairs), 2, report)
             locate.assert_called_once()
             detect.assert_called_once()
             for pair, mode in zip(pairs, ("equal", "weighted")):
-                single, _ = self.web(debug_mode=mode, **options)
+                single, _ = self.web(debug_enabled="on", reference_weighting=mode, **options)
                 actual = read_rgb(pair.target)
                 self.assertEqual(actual.dtype, np.uint16)
                 np.testing.assert_array_equal(actual, read_rgb(single[0].target))

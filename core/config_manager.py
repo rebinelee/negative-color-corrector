@@ -58,16 +58,27 @@ class ProvidersConfig:
     custom_api_base: str = ""
 
 
+REFERENCE_WEIGHTINGS = ("equal", "weighted", "both")
+
+
 @dataclass
 class DebugConfig:
     enabled: bool = False
-    reference_weighting: str = "both"
+    reference_weighting: str = "equal"
 
     def __post_init__(self):
         if not isinstance(self.enabled, bool):
             raise ValueError("debug.enabled 必须是 true 或 false")
-        if self.reference_weighting not in ("equal", "weighted", "both"):
+        if self.reference_weighting not in REFERENCE_WEIGHTINGS:
             raise ValueError("debug.reference_weighting 必须是 equal、weighted 或 both")
+
+    @property
+    def effective_weighting(self) -> str:
+        return self.reference_weighting if self.enabled else "equal"
+
+    @property
+    def file_suffix(self) -> str:
+        return f"_debug_{self.reference_weighting}" if self.enabled else ""
 
 
 @dataclass
@@ -271,10 +282,10 @@ DEFAULT_CONFIG_CONTENT = """// ~/.negative-corrector/config.json5
     levels_percentile: 0.2,
   },
 
-  // ─── 中性灰参考点对照测试 ───
+  // ─── 调试设置 ───
   debug: {
-    enabled: false, // 开启后每张原图附带一份 .log 文件，关闭时等权校色并沿用原名
-    reference_weighting: "both", // equal 等权、weighted 加权、both 同时导出
+    enabled: false, // Debug 总开关。开启后记录完整日志并标记文件名，关闭后忽略所有调试选项
+    reference_weighting: "equal", // 参考点合并方式，仅调试时生效。equal 等权、weighted 加权、both 同时导出
   },
 }
 """
@@ -443,7 +454,7 @@ class ConfigManager:
         return AppConfig(
             debug=DebugConfig(
                 enabled=debug_data.get("enabled", False),
-                reference_weighting=debug_data.get("reference_weighting", "both"),
+                reference_weighting=debug_data.get("reference_weighting", DebugConfig.reference_weighting),
             ),
             providers=ProvidersConfig(
                 openrouter_api_key=str(

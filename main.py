@@ -22,7 +22,7 @@ from pathlib import Path
 
 from core.cast_detector import REASONING_EFFORT_CHOICES
 from core.debug_log import debug_session
-from core.engine import DEBUG_MODES
+from core.config_manager import REFERENCE_WEIGHTINGS
 from core.image_io import (
     BATCH_LIMIT, IMAGE_EXTENSIONS, load_image, output_paths, save_image,
     normalize_output_filename as _normalize_output_filename,
@@ -79,8 +79,10 @@ def main():
                         help="AI 反馈最大迭代次数")
     parser.add_argument("--threshold", type=float, default=None,
                         help="偏色容忍度")
-    parser.add_argument("--debug", choices=DEBUG_MODES, default=None,
-                        help="中性灰对照调试：off 关闭，equal 等权，weighted 加权，both 同时导出两版。开启时每张图保存一份日志")
+    parser.add_argument("--debug", action=argparse.BooleanOptionalAction, default=None,
+                        help="Debug 总开关。开启后每张图记录完整日志，文件名标记调试配置")
+    parser.add_argument("--reference-weighting", choices=REFERENCE_WEIGHTINGS,
+                        help="仅 Debug 开启时生效。中性灰参考点按 equal 等权、weighted 加权或 both 同时导出两版")
     parser.add_argument("--no-cli", action="store_true",
                         help="启动 GUI 界面（而非 CLI 模式）")
     parser.add_argument("--gui", action="store_true",
@@ -171,7 +173,8 @@ def _run_cli(args) -> int:
         model=args.model,
         reasoning_effort=args.reasoning_effort,
         timeout=args.timeout,
-        debug_mode=args.debug,
+        debug_enabled=args.debug,
+        reference_weighting=args.reference_weighting,
     )
     try:
         config, warning = build_correction_config(ConfigManager(), options)
@@ -196,7 +199,7 @@ def _run_cli(args) -> int:
                 print(f"\n--- [{idx}/{total}] {os.path.basename(input_path)} ---")
 
             base = Path(args.output or _default_output(input_path, args.output_filename))
-            targets = output_paths(base, config.debug_mode)
+            targets = output_paths(base, config.debug)
             with debug_session(input_path, targets, config, warning, entry="cli"):
                 if "log" in targets:
                     print(f"[NCC] 调试日志: {targets['log']}")

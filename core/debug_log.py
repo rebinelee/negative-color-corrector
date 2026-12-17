@@ -84,11 +84,11 @@ def record_result(mode, result):
 @contextmanager
 def debug_session(source, targets, config, warning, *, entry):
     """在解码前创建日志，成功和失败均结束记录，日志名与导出文件一起去重。"""
-    path = targets.get("log")
-    if path is None:
+    if not config.debug.enabled:
         yield
         return
 
+    path = targets["log"]
     start = monotonic()
     with path.open("x", encoding="utf-8", buffering=1, errors="backslashreplace") as stream:
         write_error = None
@@ -111,11 +111,12 @@ def debug_session(source, targets, config, warning, *, entry):
         token = _current.set((write, config.vlm_api_key))
         try:
             settings = {key: getattr(config, key) for key in (
-                "debug_mode", "film_type", "levels_percentile", "warmth_enabled",
+                "film_type", "levels_percentile", "warmth_enabled",
                 "warmth_style", "warmth_strength", "detector_mode", "cast_threshold",
                 "max_iterations", "vlm_model", "vlm_reasoning_effort", "vlm_timeout",
                 "vlm_allow_keyless",
             )}
+            settings["debug"] = asdict(config.debug)
             settings["vlm_host"] = urlsplit(config.vlm_api_base).hostname
             event("start", entry=entry, source=Path(source).name, config=settings,
                   files={mode: p.name for mode, p in targets.items()}, warning=warning)

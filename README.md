@@ -418,41 +418,49 @@ CLI 全部处理成功时退出码为 `0`。指定的输入路径不存在，或
 
 CLI 和 Web UI 调用视觉模型定位中性灰、判断偏色时，均使用 `temperature=0.1` 来减少重复处理时的结果波动。若接口返回 HTTP 400 或 422 并指出温度参数不受支持，程序会省略该参数重试一次。输出长度沿用服务端默认值。
 
-### Debug 中性灰参考点对照测试
+### Debug 调试
 
-默认关闭 Debug，按等权校色并沿用原文件名。增加测试样本时，推荐一次导出两版，避免两次请求模型选到不同的位置。
+`debug.enabled` 是统一开关，默认关闭。开启后，每张输入图都会记录完整日志，导出文件名标明调试配置。关闭后，所有调试选项都暂时失效，按等权校色、沿用原文件名且不写日志。
 
-```bash
-python main.py IMG308.tif -w none --debug both
-```
-
-| CLI 参数 | Web UI「Debug · 中性灰参考点」 | 导出文件名 |
-| --- | --- | --- |
-| `--debug off` | 关闭 | `IMG308.tif` |
-| `--debug equal` | 等权 | `IMG308_debug_equal.tif` |
-| `--debug weighted` | 加权 | `IMG308_debug_weighted.tif` |
-| `--debug both` | 同时导出两版 | 同时生成上面两份调试文件 |
-
-两版共用一次 VLM 选点、同一组采样窗口和等权黑白场。若启用最终偏色检测，`both` 只检测等权结果，两版使用相同的修正量。单独运行 `weighted` 时会检测加权结果。只有一个有效点、各点权重相同或回退到本地算法时，两版图像相同。
-
-调试后缀也适用于 `--filename`、`-o` 和 Web 自定义名称。若同一目录下已有同名调试结果，两版一起编号，例如 `IMG308_2_debug_equal.tif` 和 `IMG308_2_debug_weighted.tif`。Web 可在「切换对比图片」中切换版本，打包下载保留各自的文件名。
-
-**调试日志**随 Debug 自动开启。每张输入图生成一份 UTF-8 `.log` 文件，每行是一条 JSON 记录。CLI 把日志写到导出目录，Web 可单独下载或随 ZIP 打包。调试关闭时不写日志。
-
-- `equal` 和 `weighted` 分别生成 `IMG308_debug_equal.log` 和 `IMG308_debug_weighted.log`。`both` 共用 `IMG308_debug_both.log`，其中两条 `result` 记录分别标明模式、点位权重、参考 RGB 与通道补偿。
-- 日志从读图前开始，记录时间、累计耗时、生效配置、输入尺寸与位深、缓存、模型提示词与回答、重试与回退、采样窗口误差、色阶、暖调、偏色反馈和导出结果。读图或导出失败时可查看 `failure` 记录中的错误和调用栈。
-- 日志不保存 API 密钥、请求头、图片本体或模型内部推理。文件名、模型对场景的描述和异常中的本机路径可能包含私人信息，分享前请检查。
-
-如需持续开启，在 `~/.negative-corrector/config.json5` 顶层加入 `debug`。将 `enabled` 改为 `false` 即可关闭。CLI 和 Web 临时选择优先于文件配置。
+在 `~/.negative-corrector/config.json5` 顶层可以分别设置总开关与调试选项。
 
 ```json5
 {
   debug: {
     enabled: true,
-    reference_weighting: "both", // equal、weighted 或 both
+    reference_weighting: "equal", // 默认等权，可改为 weighted 或 both
   },
 }
 ```
+
+CLI 用 `--debug` 开启、`--no-debug` 关闭。Web UI 的「Debug」面板提供「Debug 总开关」和「参考点合并方式」两个控件。两项各自继承配置文件，临时修改只对本批次生效。只指定参考点合并方式不会自动开启 Debug。
+
+#### 中性灰参考点对照
+
+调试选项 `debug.reference_weighting` 控制参考点合并方式。增加测试样本时，推荐一次导出两版，避免两次请求模型选到不同的位置。
+
+```bash
+python main.py IMG308.tif -w none --debug --reference-weighting both
+```
+
+| CLI 参数 | Web UI 设置 | 导出文件名 |
+| --- | --- | --- |
+| `--no-debug` | 总开关关闭 | `IMG308.tif` |
+| `--debug --reference-weighting equal` | 开启，等权 | `IMG308_debug_equal.tif` |
+| `--debug --reference-weighting weighted` | 开启，加权 | `IMG308_debug_weighted.tif` |
+| `--debug --reference-weighting both` | 开启，同时导出两版 | 同时生成上面两份调试文件 |
+
+两版共用一次 VLM 选点、同一组采样窗口和等权黑白场。若启用最终偏色检测，`both` 只检测等权结果，两版使用相同的修正量。单独运行 `weighted` 时会检测加权结果。只有一个有效点、各点权重相同或回退到本地算法时，两版图像相同。
+
+调试后缀也适用于 `--filename`、`-o` 和 Web 自定义名称。若同一目录下已有同名调试结果，两版一起编号，例如 `IMG308_2_debug_equal.tif` 和 `IMG308_2_debug_weighted.tif`。Web 可在「切换对比图片」中切换版本，打包下载保留各自的文件名。
+
+#### 调试日志
+
+每张输入图生成一份 UTF-8 `.log` 文件，每行是一条 JSON 记录。CLI 把日志写到导出目录，Web 可单独下载或随 ZIP 打包。调试关闭时不写日志。
+
+- `equal` 和 `weighted` 分别生成 `IMG308_debug_equal.log` 和 `IMG308_debug_weighted.log`。`both` 共用 `IMG308_debug_both.log`，其中两条 `result` 记录分别标明模式、点位权重、参考 RGB 与通道补偿。
+- 日志从读图前开始，记录时间、累计耗时、生效配置、输入尺寸与位深、缓存、模型提示词与回答、重试与回退、采样窗口误差、色阶、暖调、偏色反馈和导出结果。读图或导出失败时可查看 `failure` 记录中的错误和调用栈。
+- 日志不保存 API 密钥、请求头、图片本体或模型内部推理。文件名、模型对场景的描述和异常中的本机路径可能包含私人信息，分享前请检查。
 
 ### Web UI 与配置
 

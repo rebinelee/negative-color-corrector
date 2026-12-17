@@ -36,9 +36,44 @@ class CliExitCodeTests(unittest.TestCase):
         self.assertTrue(self.output.is_file())
         self.assertFalse(list(self.output.parent.glob("*.log")))
 
+    def test_debug_alone_records_log_without_changing_correction(self):
+        normal = self.cli("good.png")
+        self.assertEqual(normal.returncode, 0, normal.stderr)
+        result = self.cli("--debug", "good.png")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        folder = self.output.parent
+        self.assertEqual((folder / "good_debug_equal.png").read_bytes(), self.output.read_bytes())
+        self.assertFalse((folder / "good_debug_weighted.png").exists())
+        log = (folder / "good_debug_equal.log").read_text(encoding="utf-8")
+        entries = [json.loads(line) for line in log.splitlines()]
+        self.assertEqual(entries[0]["config"]["debug"], {"enabled": True, "reference_weighting": "equal"})
+        self.assertEqual(entries[-1]["event"], "complete")
+
+    def test_weighting_does_not_enable_debug(self):
+        result = self.cli("good.png", "--reference-weighting", "both")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Debug 已关闭", result.stderr)
+        self.assertEqual(list(self.output.parent.iterdir()), [self.output])
+
+    def test_debug_switch_preserves_saved_weighting(self):
+        self.config.write_text("""{
+            detector: {mode: 'heuristic', provider: 'ollama'},
+            debug: {enabled: false, reference_weighting: 'both'},
+        }""", encoding="utf-8")
+        saved = self.config.read_bytes()
+        result = self.cli("good.png")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.output.parent.iterdir()), [self.output])
+        result = self.cli("good.png", "--debug")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({p.name for p in self.output.parent.iterdir()}, {
+            "good.png", "good_debug_equal.png", "good_debug_weighted.png", "good_debug_both.log",
+        })
+        self.assertEqual(self.config.read_bytes(), saved)
+
     def test_debug_logs_decode_failure_and_keeps_each_retry(self):
         for suffix in ("", "_2"):
-            result = self.cli("bad.png", "good.png", "--debug", "both")
+            result = self.cli("bad.png", "good.png", "--debug", "--reference-weighting", "both")
             self.assertEqual(result.returncode, 1, result.stderr)
             for stem, last in (("bad", "failure"), ("good", "complete")):
                 log = self.output.parent / f"{stem}{suffix}_debug_both.log"
@@ -60,9 +95,9 @@ class CliExitCodeTests(unittest.TestCase):
         }""", encoding="utf-8")
         for options, expected in [
             ([], ["good_debug_weighted.png"]),
-            (["--debug", "both"], ["good_2_debug_equal.png", "good_2_debug_weighted.png"]),
-            (["--debug", "equal", "--filename", "test.1.PNG"], ["test.1_debug_equal.PNG"]),
-            (["--debug", "off"], ["good.png"]),
+            (["--debug", "--reference-weighting", "both"], ["good_2_debug_equal.png", "good_2_debug_weighted.png"]),
+            (["--reference-weighting", "equal", "--filename", "test.1.PNG"], ["test.1_debug_equal.PNG"]),
+            (["--no-debug"], ["good.png"]),
         ]:
             result = self.cli("good.png", *options)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -72,7 +107,7 @@ class CliExitCodeTests(unittest.TestCase):
     def test_explicit_debug_output_does_not_overwrite_target(self):
         path = self.root / "custom.png"
         path.write_bytes(b"preserve")
-        result = self.cli("good.png", "--debug", "both", "-o", str(path))
+        result = self.cli("good.png", "--debug", "--reference-weighting", "both", "-o", str(path))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(path.read_bytes(), b"preserve")
         for mode in ("equal", "weighted"):
