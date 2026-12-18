@@ -277,6 +277,23 @@ class MaskAnalyzerTests(unittest.TestCase):
         self.assertIsNone(mask_analyzer._sample_neighborhood_adaptive(
             image, ["a", "b"], side_min=3, side_max=11))      # 非数值
 
+    def test_uncorrected_previews_use_full_16bit_range_and_preserve_sampling_pixels(self):
+        image = np.array([[[0, 127, 255], [65535, 32896, 514]]], dtype=np.float32)
+        for film, mode, expected in (
+            ("negative", "invert", [[0, 0, 0], [255, 128, 2]]),
+            ("negative", "original", [[255, 254, 254], [0, 127, 253]]),
+            ("positive", "original", [[0, 0, 0], [255, 128, 2]]),
+            ("positive", "invert", [[0, 0, 0], [255, 128, 2]]),
+        ):
+            with self.subTest(film=film, mode=mode):
+                original = image.copy()
+                preview = mask_analyzer._prepare_vlm_preview(image, {
+                    "film_type": film, "vlm_preview": mode, "max_val": 65535.0,
+                })
+                self.assertEqual(preview.dtype, np.uint8)
+                np.testing.assert_array_equal(preview, [expected])
+                np.testing.assert_array_equal(image, original)
+
     def test_vlm_receives_algorithmically_precorrected_preview(self):
         image = np.full((40, 40, 3), 40000.0, dtype=np.float32)
         captured = {}

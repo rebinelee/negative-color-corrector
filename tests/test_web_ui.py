@@ -1,12 +1,13 @@
 """在不安装 Gradio 的 CLI 环境中也能验证网页参数与实际校色结果。"""
 
+import base64
 import json
 import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from importlib.util import find_spec
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -415,6 +416,32 @@ class WebPipelineTests(unittest.TestCase):
         self.assertEqual(weighted["confidences"], [0.9, 0.4])
         self.assertEqual(equal["points"], weighted["points"])
 
+    def test_inline_reasoning_is_removed_before_logging_and_parsing(self):
+        answer = '{"regions":[{"center":[0.5,0.5]}]}'
+        responses = [
+            '<think>private-first\n<THINK>private-nested</THINK>private-tail</think>'
+            '<thinking>private-next</thinking>\n```json\n' + answer + '\n```',
+            '<reasoning>private-cast</reasoning>bad JSON<think>private-truncated',
+        ]
+        self.post.return_value.json.side_effect = [
+            {"choices": [{"message": {"content": text}}]} for text in responses
+        ]
+        batch = BatchDownloads()
+        with redirect_stdout(StringIO()) as console:
+            pairs, report = correct_files([self.source], PipelineOptions(
+                detector_mode="vlm_api", provider="ollama", debug_enabled=True,
+            ), self.root, downloads=batch)
+        self.assertEqual(self.post.call_count, 2)
+        self.assertEqual(pairs[0].points, ((0.5, 0.5),))
+        log = Path(batch.logs[0]).read_text(encoding="utf-8")
+        for output in (log, report, console.getvalue()):
+            self.assertNotIn("private-", output)
+        self.assertIn("响应解析失败: bad JSON", log)
+        records = [json.loads(line) for line in log.splitlines()]
+        replies = [r["content"] for r in records if r["event"] == "vlm_response"]
+        self.assertIn(answer, replies[0])
+        self.assertEqual(replies[1], "bad JSON")
+
     def test_vlm_connection_error_redacts_query_in_log_and_report(self):
         # urllib3 的连接失败消息通常只包含请求路径，密钥也可能与 Authorization 不同。
         self.post.side_effect = requests.ConnectionError(
@@ -556,7 +583,8 @@ class WebPipelineTests(unittest.TestCase):
             self.assertFalse(np.array_equal(read_rgb(pairs[0].target), read_rgb(pairs[1].target)))
 
     def test_invalid_debug_configuration_rejected_before_processing(self):
-        for value in ("{enabled:'false'}", "{enabled:true,reference_weighting:'typo'}", "true"):
+        for value in ("{enabled:'false'}", "{enabled:true,reference_weighting:'typo'}",
+                      "{vlm_preview:'typo'}", "true"):
             with self.subTest(value=value):
                 self.config.write_text("{debug:" + value + "}", encoding="utf-8")
                 pairs, report = self.web()
@@ -590,6 +618,37 @@ class WebPipelineTests(unittest.TestCase):
         np.testing.assert_array_equal(original, restored)
         np.testing.assert_array_equal(combined, actual)
         self.assertEqual(Path(pairs[0].target).read_bytes(), exported)
+
+    @unittest.skipUnless(find_spec("tifffile"), "需要 tifffile")
+    def test_normalized_float_tiff_preview_preserves_gradient_and_sampling(self):
+        import tifffile
+
+        self.source = self.root / "normalized.tif"
+        row = np.linspace(0.01, 0.99, 256, dtype=np.float32)
+        pixels = np.tile(row[None, :, None], (48, 1, 3))
+        tifffile.imwrite(self.source, pixels, photometric="rgb")
+        with patch("core.mask_analyzer._request_vlm_json",
+                   return_value={"regions": [{"center": [0.5, 0.5]}]}) as locate:
+            for film in ("negative", "positive"):
+                options = dict(film_type=film, detector_mode="vlm_api", warmth_style="none")
+                baseline, _ = self.web(**options)
+                for mode in ("invert", "original"):
+                    with self.subTest(film=film, mode=mode):
+                        pairs, report = self.web(**options, debug_enabled="on", vlm_preview=mode)
+                        self.assertEqual(len(pairs), 1, report)
+                        jpeg = base64.b64decode(locate.call_args.kwargs["image_b64"])
+                        with Image.open(BytesIO(jpeg)) as preview:
+                            actual = np.asarray(preview)[0, :, 0]
+                        expected = 1 - row if film == "negative" and mode == "invert" else row
+                        np.testing.assert_allclose(actual, expected * 255, atol=2)
+                        np.testing.assert_array_equal(read_rgb(pairs[0].target), read_rgb(baseline[0].target))
+
+    def test_dark_uint8_is_not_treated_as_normalized_float(self):
+        Image.new("RGB", (32, 32), (1, 1, 1)).save(self.source)
+        with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": []}) as locate:
+            self.web(detector_mode="vlm_api", warmth_style="none", debug_enabled="on", vlm_preview="original")
+        with Image.open(BytesIO(base64.b64decode(locate.call_args.kwargs["image_b64"]))) as preview:
+            self.assertEqual(preview.getpixel((0, 0)), (1, 1, 1))
 
     @unittest.skipUnless(find_spec("tifffile"), "需要 tifffile")
     def test_float32_tiff_keeps_markers_and_ignores_stale_point_selections(self):
@@ -917,6 +976,35 @@ class WebPipelineTests(unittest.TestCase):
                 before, after = _compare(pairs, 0)
                 for display in (before, after):
                     self.assertEqual(np.asarray(display).dtype, np.uint8)
+
+    def test_vlm_preview_config_and_batch_overrides(self):
+        self.config.write_text("""{
+            detector: {mode: 'vlm_api', provider: 'ollama'},
+            correction: {film_type: 'negative', warmth_style: 'none'},
+            debug: {enabled: true, vlm_preview: 'original', reference_weighting: 'both'},
+        }""", encoding="utf-8")
+        saved = self.config.read_bytes()
+        with patch("core.mask_analyzer._request_vlm_json",
+                   return_value={"regions": [{"center": [0.5, 0.5]}]}) as locate:
+            pairs, report = self.web(vlm_preview=INHERIT)
+            self.assertIn("VLM 预览 original", report)
+            self.assertEqual([Path(p.target).name for p in pairs],
+                             ["scan_debug_equal_original.png", "scan_debug_weighted_original.png"])
+            self.assertTrue(Path(pairs[0].target).with_name("scan_debug_both_original.log").exists())
+            self.assertIn("uninverted", locate.call_args.kwargs["prompt"])
+            self.web(vlm_preview="invert")
+            self.assertIn("Only inversion", locate.call_args.kwargs["prompt"])
+            self.cli("--vlm-preview", "invert")
+            self.assertEqual(locate.call_args_list[-2], locate.call_args_list[-1])
+            self.assertTrue((self.root / "cli_debug_both_invert.log").exists())
+            normal, report = self.web(debug_enabled="off", vlm_preview="original")
+            self.assertIn("Debug 已关闭", report)
+            self.assertEqual(Path(normal[0].target).name, "scan.png")
+            self.assertIn("white-balanced", locate.call_args.kwargs["prompt"])
+            self.cli("--vlm-preview", "heuristic")
+            self.assertEqual(locate.call_args_list[-2], locate.call_args_list[-1])
+            self.assertEqual(locate.call_count, 5)
+        self.assertEqual(self.config.read_bytes(), saved)
 
     def test_mask_preview_cache_respects_each_override_but_reuses_across_models(self):
         with patch.dict(os.environ, NCC_DISABLE_CACHE=""):

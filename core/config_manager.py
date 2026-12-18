@@ -59,26 +59,40 @@ class ProvidersConfig:
 
 
 REFERENCE_WEIGHTINGS = ("equal", "weighted", "both")
+VLM_PREVIEW_MODES = ("heuristic", "invert", "original")
 
 
 @dataclass
 class DebugConfig:
     enabled: bool = False
     reference_weighting: str = "equal"
+    vlm_preview: str = "heuristic"
 
     def __post_init__(self):
         if not isinstance(self.enabled, bool):
             raise ValueError("debug.enabled 必须是 true 或 false")
         if self.reference_weighting not in REFERENCE_WEIGHTINGS:
             raise ValueError("debug.reference_weighting 必须是 equal、weighted 或 both")
+        if self.vlm_preview not in VLM_PREVIEW_MODES:
+            raise ValueError("debug.vlm_preview 必须是 heuristic、invert 或 original")
 
     @property
     def effective_weighting(self) -> str:
         return self.reference_weighting if self.enabled else "equal"
 
     @property
+    def effective_vlm_preview(self) -> str:
+        return self.vlm_preview if self.enabled else "heuristic"
+
+    def suffix_for(self, weighting: str) -> str:
+        if not self.enabled:
+            return ""
+        preview = "" if self.vlm_preview == "heuristic" else f"_{self.vlm_preview}"
+        return f"_debug_{weighting}{preview}"
+
+    @property
     def file_suffix(self) -> str:
-        return f"_debug_{self.reference_weighting}" if self.enabled else ""
+        return self.suffix_for(self.reference_weighting)
 
 
 @dataclass
@@ -286,6 +300,7 @@ DEFAULT_CONFIG_CONTENT = """// ~/.negative-corrector/config.json5
   debug: {
     enabled: false, // Debug 总开关。开启后记录完整日志并标记文件名，关闭后忽略所有调试选项
     reference_weighting: "equal", // 参考点合并方式，仅调试时生效。equal 等权、weighted 加权、both 同时导出
+    vlm_preview: "heuristic", // VLM 选点预览。heuristic 启发式初步校色、invert 仅反色（负片）、original 不反色
   },
 }
 """
@@ -455,6 +470,7 @@ class ConfigManager:
             debug=DebugConfig(
                 enabled=debug_data.get("enabled", False),
                 reference_weighting=debug_data.get("reference_weighting", DebugConfig.reference_weighting),
+                vlm_preview=debug_data.get("vlm_preview", DebugConfig.vlm_preview),
             ),
             providers=ProvidersConfig(
                 openrouter_api_key=str(

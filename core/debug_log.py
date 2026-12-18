@@ -16,6 +16,7 @@ import numpy as np
 
 
 _current = ContextVar("correction_log", default=None)
+_reasoning_tag = re.compile(r"<(/?)(?:think|thinking|reasoning)\b[^>]*>", re.I)
 _private_field = re.compile(r"(?:api[_-]?key|authorization|token|password|image_b64|image_url)$", re.I)
 _image = re.compile(r"data:image/[^;,\s]+;base64,[a-zA-Z0-9+/=_-]+", re.I)
 # urllib3 连接异常会把主机和请求路径分开打印，例如 "with url: /v1?key=..."。
@@ -25,8 +26,29 @@ _credentials = re.compile(
 )
 
 
+def strip_reasoning(value: str) -> str:
+    """移除兼容接口混在正文中的推理块。截断时也不保留未闭合的推理文本。"""
+    if "<" not in value:
+        return value
+    parts = []
+    start = depth = 0
+    for tag in _reasoning_tag.finditer(value):
+        if tag[1]:
+            # 有些接口省略开头的 <think>，只输出结束标签。
+            depth = max(0, depth - 1)
+        else:
+            if depth == 0:
+                parts.append(value[start:tag.start()])
+            depth += 1
+        start = tag.end()
+    if depth == 0:
+        parts.append(value[start:])
+    return "".join(parts)
+
+
 def redact_text(value: str, secret: str = "") -> str:
     """日志与用户可见的诊断信息共用脱敏规则。"""
+    value = strip_reasoning(value)
     if secret:
         value = value.replace(secret, "***")
     value = _image.sub("[image omitted]", value)

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import sqlite3
@@ -16,6 +17,8 @@ from core.cache import (
     store_preprocessed_jpeg,
 )
 from core.engine import CorrectionConfig, Engine
+from core.config_manager import DebugConfig
+from core.cast_detector import _encode_image
 from core.mask_analyzer import MaskResult
 
 
@@ -42,6 +45,24 @@ class PreprocessCacheTests(unittest.TestCase):
             build_photo_cache_key(image),
             build_photo_cache_key(different_image),
         )
+
+    def test_heuristic_ignores_legacy_preview_with_inferred_16bit_range(self):
+        image = np.tile(np.arange(64, dtype=np.uint16)[None, :, None], (32, 1, 3))
+        legacy = hashlib.sha256(b"\0".join((b"preprocess-v3", b"positive", b"0.2", b"uint16",
+                                            str(image.shape).encode("ascii"), b"")))
+        legacy.update(image.tobytes())
+        config = CorrectionConfig(film_type="positive", warmth_style="none", vlm_api_key="test")
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, NCC_CACHE_DIR=tmp, NCC_DISABLE_CACHE=""), \
+             patch("core.cast_detector._call_vlm_api", return_value='{"regions":[]}') as request, \
+             patch("core.mask_analyzer._prepare_vlm_preview", wraps=mask_analyzer._prepare_vlm_preview) as prepare:
+            self.assertTrue(store_preprocessed_jpeg(legacy.hexdigest(), b"\xff\xd8legacy"))
+            Engine(config).correct(image)
+            Engine(config).correct(image)
+            self.assertEqual(prepare.call_count, 1)
+            self.assertEqual(prepare.call_args.args[1]["max_val"], 65535.0)
+            self.assertEqual(request.call_args_list[0], request.call_args_list[1])
+            self.assertEqual(_db_entry_count(tmp), 2)
 
     def test_cache_round_trip_uses_single_sqlite_database(self):
         with tempfile.TemporaryDirectory() as tmp, \
@@ -149,6 +170,36 @@ class PreprocessCacheTests(unittest.TestCase):
                 })
 
         self.assertIsNotNone(second)
+
+    def test_debug_preview_changes_only_location_request_and_separates_cache(self):
+        pixels = np.random.default_rng(51).integers(0, 256, (48, 64, 3), dtype=np.uint8)
+        pixels[16:32, 24:40] = [170, 130, 90]
+        response = '{"regions":[{"center":[0.5,0.5]}],"cast":"ok"}'
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, NCC_CACHE_DIR=tmp, NCC_DISABLE_CACHE=""), \
+             patch("core.cast_detector._call_vlm_api", return_value=response) as request, \
+             patch("core.mask_analyzer._prepare_vlm_preview", wraps=mask_analyzer._prepare_vlm_preview) as prepare:
+            previews = {}
+            for mode in ("heuristic", "invert", "original", "invert", "original", "heuristic"):
+                cfg = CorrectionConfig(vlm_api_key="test", detector_mode="vlm_api",
+                                       debug=DebugConfig(enabled=True, vlm_preview=mode))
+                result = Engine(cfg).correct(pixels)
+                self.assertEqual(result.mask_info.method, "vlm_gray")
+                self.assertEqual((result.mask_info.ref_r, result.mask_info.ref_g, result.mask_info.ref_b),
+                                 (85, 125, 165))
+                locate, cast = request.call_args_list[-2:]
+                if not previews:
+                    baseline = result.image
+                    cast_request = cast
+                np.testing.assert_array_equal(result.image, baseline)
+                self.assertEqual(cast, cast_request)
+                self.assertEqual(previews.setdefault(mode, locate), locate)
+            self.assertEqual(prepare.call_count, 3)
+            self.assertEqual(_db_entry_count(tmp), 3)
+            self.assertEqual(request.call_count, 12)
+        self.assertEqual(len({c.kwargs["image_b64"] for c in previews.values()}), 3)
+        for mode, expected in (("invert", 255 - pixels), ("original", pixels)):
+            self.assertEqual(previews[mode].kwargs["image_b64"], _encode_image(expected, quality=90))
 
     def test_engine_checks_cache_before_inversion(self):
         image = np.full((8, 8, 3), 128, dtype=np.uint8)

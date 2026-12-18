@@ -60,7 +60,7 @@ def analyze_mask(image: np.ndarray, vlm_config: Optional[dict] = None) -> MaskRe
     """
     _h, _w = image.shape[:2]
 
-    # ── 策略 A: 算法预校色 → VLM 定位中性灰 ──
+    # ── 策略 A: 预览图 → VLM 定位中性灰 ──
     if vlm_config and (vlm_config.get("api_key") or
                        (vlm_config.get("allow_keyless") and vlm_config.get("api_base"))):
         vlm_result = _vlm_find_neutral_gray(image, vlm_config)
@@ -164,18 +164,30 @@ def _reference_weights(confidences, errors):
     return confidence, weights / weights.sum()
 
 
-def _vlm_find_neutral_gray(image: np.ndarray, vlm_config: dict) -> Optional[MaskResult]:
-    """用 VLM 识别图中可能的中性灰区域，采样其 RGB 作为参考点。
-
-    VLM 失败或没有返回有效区域时返回 None。
-    """
-    from .cast_detector import _encode_image_bytes
-
-    prompt = """Analyze this already-inverted color-negative scan.
+def _neutral_gray_prompt(preview_mode: str, negative: bool) -> str:
+    """描述模型实际看到的预览，选点标准和返回格式保持一致。"""
+    if not negative:
+        scan = "positive film scan"
+        description = ("This positive scan has been preliminarily white-balanced and normalized."
+                       if preview_mode == "heuristic" else "This positive scan has had no color correction.")
+    elif preview_mode == "original":
+        scan = "uninverted color-negative scan"
+        description = ("This is the original negative with its orange mask. Brightness and colors are "
+                       "reversed. Infer the original scene's materials, not neutral pixels in the negative.")
+    elif preview_mode == "invert":
+        scan = "already-inverted color-negative scan"
+        description = ("Only inversion has been applied. Expect a strong color cast without "
+                       "white balance or levels correction.")
+    else:
+        scan = "already-inverted color-negative scan"
+        description = ("The supplied image has already been inverted from a color negative and has\n"
+                       "been preliminarily white-balanced and normalized by an algorithm for viewing.")
+    goal = "removing the film orange\nmask" if negative else "color correction"
+    sample_source = "inverted image" if negative else "positive image"
+    return f"""Analyze this {scan}.
 
 Your task is to identify 1-3 regions in the depicted original scene that
-are most likely neutral in color and suitable for removing the film orange
-mask. You are the PRIMARY reference selector; do not defer to an algorithm.
+are most likely neutral in color and suitable for {goal}. You are the PRIMARY reference selector; do not defer to an algorithm.
 
 Prefer actual neutral materials or objects:
 - gray concrete, gray walls, asphalt, gray pavement
@@ -188,10 +200,9 @@ Do not use:
 - strong shadows, specular highlights, overexposed white areas
 - narrow edges or areas contaminated by adjacent colors
 
-The supplied image has already been inverted from a color negative and has
-been preliminarily white-balanced and normalized by an algorithm for viewing.
+{description}
 Use this preview only to identify materials and locations. The program will
-sample the final RGB reference from the original-resolution inverted image.
+sample the final RGB reference from the original-resolution {sample_source}.
 Return a normalized center
 coordinate [x, y] for each region (0.0-1.0, left-to-right/top-to-bottom).
 The program will sample at least a 3x3 neighborhood around each center from
@@ -201,20 +212,31 @@ detail as the center.
 For each region, describe its material and approximate location. Give a
 confidence from 0 to 1 that the material is neutral in the original scene
 (1 = most certain), independent of how bright it is. Respond in JSON only:
-{"regions": [{"description": "...", "location": "...",
-"center": [x, y], "confidence": 0.0}]}
+{{"regions": [{{"description": "...", "location": "...",
+"center": [x, y], "confidence": 0.0}}]}}
 
-Return 1-3 credible regions. Return {"regions": []} only when no credible
+Return 1-3 credible regions. Return {{"regions": []}} only when no credible
     neutral reference exists."""
 
+
+def _vlm_find_neutral_gray(image: np.ndarray, vlm_config: dict) -> Optional[MaskResult]:
+    """用 VLM 识别图中可能的中性灰区域，采样其 RGB 作为参考点。
+
+    VLM 失败或没有返回有效区域时返回 None。
+    """
+    from .cast_detector import _encode_image_bytes
+
+    preview_mode = vlm_config.get("vlm_preview", "heuristic")
+    negative = vlm_config.get("film_type", "negative") == "negative"
     try:
         use_cache = cache_enabled()
         photo_key = vlm_config.get("photo_key")
         if use_cache and not photo_key:
-            # 直接调用时，image 已是待分析的正像。
+            # 直接调用时传入的是正像。还原负片的缓存须与直接使用正片的缓存区分。
             photo_key = build_photo_cache_key(
-                image, film_type="positive",
+                image, film_type="inverted" if negative and preview_mode == "original" else "positive",
                 levels_percentile=vlm_config.get("levels_percentile", 0.2),
+                vlm_preview=preview_mode,
             )
 
         if "cached_preprocessed_jpeg" in vlm_config:
@@ -245,7 +267,7 @@ Return 1-3 credible regions. Return {"regions": []} only when no credible
             api_base=vlm_config.get("api_base", ""),
             api_key=vlm_config.get("api_key", ""),
             model=vlm_config.get("model", "openai/gpt-4o-mini"),
-            prompt=prompt,
+            prompt=_neutral_gray_prompt(preview_mode, negative),
             image_b64=img_b64,
             timeout=vlm_config.get("timeout", 30),
             reasoning_effort=vlm_config.get("reasoning_effort", "auto"),
@@ -368,8 +390,31 @@ def _restore_vlm_rgb(rgb: np.ndarray, image_max: float) -> np.ndarray:
 
 
 def _prepare_vlm_preview(image: np.ndarray, vlm_config: dict) -> np.ndarray:
-    """用非 VLM 算法预校色，生成供 VLM 识别位置的 0-255 预览图。"""
-    max_val = 65535.0 if float(np.max(image)) > 255.0 else 255.0
+    """从全分辨率正像生成选点预览，始终保留正像用于实际取样。"""
+    mode = vlm_config.get("vlm_preview", "heuristic")
+    max_val = vlm_config.get("max_val")
+    if max_val is None:
+        max_val = 65535.0 if image.dtype == np.uint16 or float(np.max(image)) > 255.0 else 255.0
+    if mode in ("invert", "original"):
+        negative = vlm_config.get("film_type", "negative") == "negative"
+        normalized = vlm_config.get("normalized_preview", False)
+        event("preview", method=mode, max_edge=PREVIEW_MAX_EDGE, jpeg_quality=PREVIEW_JPEG_QUALITY,
+              normalized_float=normalized)
+        preview = image.astype(np.float32)
+        if negative and mode == "original":
+            # 只在预览副本上恢复负片扫描值。
+            np.subtract(max_val, preview, out=preview)
+        elif negative and normalized:
+            # 引擎按 255 - x 反相，归一化负片预览需要 1 - x。
+            preview -= max_val - 1.0
+        if normalized:
+            preview *= 255.0
+            np.rint(preview, out=preview)
+        elif max_val == 65535.0:
+            preview /= 257.0
+        np.clip(preview, 0, 255, out=preview)
+        return preview.astype(np.uint8)
+
     algorithm_mask = _find_edge_reference(image)
     if algorithm_mask is None:
         global_mean = np.mean(image, axis=(0, 1))

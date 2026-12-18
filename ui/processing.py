@@ -321,7 +321,7 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
     if downloads is not None:
         downloads.debug_suffix = debug.file_suffix
     if debug.enabled:
-        reports.append(f"Debug 开启 · 参考点 {debug.reference_weighting}")
+        reports.append(f"Debug 开启 · 参考点 {debug.reference_weighting} · VLM 预览 {debug.vlm_preview}")
         if debug.reference_weighting == "both":
             reports.append("两版共用中性灰参考点和色阶。")
     completed = 0

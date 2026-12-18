@@ -14,7 +14,7 @@ import base64
 import os
 import requests
 import numpy as np
-from .debug_log import diagnostic, event
+from .debug_log import diagnostic, event, strip_reasoning
 from PIL import Image
 from .model_provider import PROVIDERS, provider_for_base
 
@@ -611,6 +611,9 @@ def _call_vlm_api(
     content = msg.get("content")
     if content is not None and not isinstance(content, str):
         raise RuntimeError("VLM API 响应的 message.content 应为文本")
+    # 先分离最终回答，避免原始推理进入响应日志或后续解析失败的摘要。
+    if content:
+        content = strip_reasoning(content)
     event("vlm_response", model=data.get("model"), content=content,
           finish_reason=choice.get("finish_reason"), usage=data.get("usage"))
 

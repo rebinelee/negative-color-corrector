@@ -22,7 +22,7 @@ from pathlib import Path
 
 from core.cast_detector import REASONING_EFFORT_CHOICES
 from core.debug_log import debug_session, redact_text
-from core.config_manager import REFERENCE_WEIGHTINGS
+from core.config_manager import REFERENCE_WEIGHTINGS, VLM_PREVIEW_MODES
 from core.image_io import (
     BATCH_LIMIT, IMAGE_EXTENSIONS, load_image, reserve_output_paths, save_image,
     normalize_output_filename as _normalize_output_filename,
@@ -83,6 +83,9 @@ def main():
                         help="Debug 总开关。开启后每张图记录完整日志，文件名标记调试配置")
     parser.add_argument("--reference-weighting", choices=REFERENCE_WEIGHTINGS,
                         help="仅 Debug 开启时生效。中性灰参考点按 equal 等权、weighted 加权或 both 同时导出两版")
+    parser.add_argument("--vlm-preview", choices=VLM_PREVIEW_MODES,
+                        help="仅 Debug 开启时生效。VLM 选点预览用 heuristic 启发式初步校色、"
+                             "invert 仅反色（负片）或 original 不反色")
     parser.add_argument("--no-cli", action="store_true",
                         help="启动 GUI 界面（而非 CLI 模式）")
     parser.add_argument("--gui", action="store_true",
@@ -175,6 +178,7 @@ def _run_cli(args) -> int:
         timeout=args.timeout,
         debug_enabled=args.debug,
         reference_weighting=args.reference_weighting,
+        vlm_preview=args.vlm_preview,
     )
     try:
         config, warning = build_correction_config(ConfigManager(), options)

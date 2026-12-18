@@ -49,7 +49,9 @@ class CliExitCodeTests(unittest.TestCase):
         self.assertFalse((folder / "good_debug_weighted.png").exists())
         log = (folder / "good_debug_equal.log").read_text(encoding="utf-8")
         entries = [json.loads(line) for line in log.splitlines()]
-        self.assertEqual(entries[0]["config"]["debug"], {"enabled": True, "reference_weighting": "equal"})
+        self.assertEqual(entries[0]["config"]["debug"], {
+            "enabled": True, "reference_weighting": "equal", "vlm_preview": "heuristic",
+        })
         self.assertEqual(entries[-1]["event"], "complete")
 
     def test_weighting_does_not_enable_debug(self):

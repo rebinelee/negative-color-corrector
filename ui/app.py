@@ -132,7 +132,7 @@ def _config_summary() -> str:
                   f"偏色容忍度 {cfg.cast_threshold:g}　·　思考强度 {cfg.vlm_reasoning_effort}　·　"
                   f"模型请求超时 {cfg.vlm_timeout} 秒")
         if cfg.debug.enabled:
-            summary += f"　/　Debug 开启 · 参考点 {cfg.debug.reference_weighting}"
+            summary += f"　/　Debug 开启 · 参考点 {cfg.debug.reference_weighting} · VLM 预览 {cfg.debug.vlm_preview}"
         if warning:
             summary += f"　{warning}"
     except (OSError, ValueError, TypeError) as exc:
@@ -204,6 +204,9 @@ def _controls(gr):
     with gr.Accordion("Debug", open=False):
         choice("debug_enabled", "Debug 总开关", [("开启", "on"), ("关闭", "off")],
                info="开启后文件名标记配置，每张原图附带完整日志，包含模型回答。关闭后忽略所有调试选项。")
+        choice("vlm_preview", "VLM 选点预览", [
+            ("启发式初步校色", "heuristic"), ("仅反色", "invert"), ("原图（不反色）", "original"),
+        ], info="仅 Debug 开启时生效。只改变中性灰选点用的预览图。正片始终跳过反色。")
         choice("reference_weighting", "参考点合并方式", [
             ("等权", "equal"), ("加权", "weighted"), ("同时导出两版", "both"),
         ], info="仅 Debug 开启时生效，默认等权。导出两版时共用选点、色阶和偏色反馈。")

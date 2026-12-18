@@ -107,8 +107,10 @@ class Engine:
     ) -> Iterator[tuple[str, CorrectionResult]]:
         """逐个返回导出模式与结果。对照组共享选点、色阶和偏色反馈。"""
         mode = self.config.debug.effective_weighting
+        vlm_preview = self.config.debug.effective_vlm_preview
         # 检测输入位深，保持在原始范围处理
-        if image.dtype == np.uint16 or (image.dtype == np.float32 and image.max() > 255):
+        float_max = image.max() if np.issubdtype(image.dtype, np.floating) else None
+        if image.dtype == np.uint16 or (image.dtype == np.float32 and float_max > 255):
             max_val = 65535.0
             bit_depth = 16
         else:
@@ -125,14 +127,19 @@ class Engine:
             photo_key = build_photo_cache_key(
                 image, film_type=self.config.film_type,
                 levels_percentile=self.config.levels_percentile,
+                vlm_preview=vlm_preview,
             )
             cached_preprocessed_jpeg = load_preprocessed_jpeg(photo_key)
             if cached_preprocessed_jpeg is not None:
-                diagnostic("[Engine] 命中预处理缓存"
-                      "（仅复用 VLM 预览；稍后仍反相用于最终全分辨率校色）")
+                diagnostic(f"[Engine] 命中 VLM 预览缓存（{vlm_preview}）")
 
+        # 反相后无法可靠推断输入范围。只为未预校色的预览识别 0–1 浮点扫描。
+        normalized_preview = bool(
+            use_vlm_mask and cached_preprocessed_jpeg is None and vlm_preview != "heuristic"
+            and float_max is not None and float_max <= 1 and image.min() >= 0
+        )
         event("preprocess", bit_depth=bit_depth, inverted=self.config.film_type == "negative",
-              vlm_enabled=use_vlm_mask, cache_enabled=cache_enabled(),
+              vlm_enabled=use_vlm_mask, vlm_preview=vlm_preview, cache_enabled=cache_enabled(),
               cache_key=photo_key, cache_hit=cached_preprocessed_jpeg is not None)
         img = image.astype(np.float32)
         del image
@@ -155,6 +162,10 @@ class Engine:
                 "timeout": self.config.vlm_timeout,
                 "reasoning_effort": self.config.vlm_reasoning_effort,
                 "levels_percentile": self.config.levels_percentile,
+                "film_type": self.config.film_type,
+                "max_val": max_val,
+                "normalized_preview": normalized_preview,
+                "vlm_preview": vlm_preview,
                 "photo_key": photo_key,
                 "cached_preprocessed_jpeg": cached_preprocessed_jpeg,
                 "reference_weighting": mode,

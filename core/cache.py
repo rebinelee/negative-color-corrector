@@ -20,8 +20,9 @@ import numpy as np
 from .debug_log import diagnostic
 
 
-CACHE_VERSION = "preprocess-v3"
-DB_FILENAME = f"{CACHE_VERSION}.db"
+# 预览算法升级时只更新键版本，旧条目仍受同一数据库的容量上限和 LRU 管理。
+CACHE_VERSION = "preprocess-v4"
+DB_FILENAME = "preprocess-v3.db"
 DEFAULT_MAX_CACHE_MB = 1024
 LEGACY_MANIFEST = "index.json"
 LEGACY_JPEG_GLOB = "preprocess-v*.jpg"
@@ -61,12 +62,15 @@ def cache_root() -> Path:
 
 def build_photo_cache_key(
     image: np.ndarray, *, film_type: str = "negative", levels_percentile: float = 0.2,
+    vlm_preview: str = "heuristic",
 ) -> str:
-    """原图、反相方式和色阶裁剪共同决定模型看到的预览。"""
+    """按预览模式隔离缓存，只有启发式初步校色依赖色阶裁剪。"""
     contiguous = np.ascontiguousarray(image)
     hasher = hashlib.sha256()
     hasher.update(CACHE_VERSION.encode("ascii"))
-    hasher.update(f"\0{film_type}\0{float(levels_percentile)}".encode("utf-8"))
+    hasher.update(f"\0{film_type}\0{vlm_preview}".encode("utf-8"))
+    if vlm_preview == "heuristic":
+        hasher.update(f"\0{float(levels_percentile)}".encode("ascii"))
     hasher.update(b"\0")
     hasher.update(str(contiguous.dtype).encode("ascii"))
     hasher.update(b"\0")

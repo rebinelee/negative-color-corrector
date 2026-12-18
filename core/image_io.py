@@ -122,15 +122,14 @@ def read_rgb(path: str) -> np.ndarray:
 
 
 def load_image_with_dtype(path: str) -> tuple[np.ndarray, np.dtype]:
-    """同时返回引擎输入和原始 RGB 类型，区分 8 位转浮点与原生浮点。"""
+    """保留原始类型，让引擎能区分近黑的 8 位图和归一化浮点 TIFF。"""
     pixels = read_rgb(path)
     record_input(pixels)
-    image = pixels.astype(np.float32) if pixels.dtype == np.uint8 else pixels
-    return image, pixels.dtype
+    return pixels, pixels.dtype
 
 
 def load_image(path: str) -> np.ndarray:
-    """8 位沿用 CLI 的 float32 输入，16 位保留 uint16 供引擎判断位深。"""
+    """保留输入类型，由引擎统一转换为 float32。"""
     return load_image_with_dtype(path)[0]
 
 
@@ -167,7 +166,7 @@ def reserve_output_paths(path: Path, debug: DebugConfig, *, unique: bool = False
             return
 
         targets = {
-            mode: path.with_name(f"{stem}_debug_{mode}{path.suffix}")
+            mode: path.with_name(f"{stem}{debug.suffix_for(mode)}{path.suffix}")
             for mode in modes
         }
         targets["log"] = path.with_name(f"{stem}{debug.file_suffix}.log")
