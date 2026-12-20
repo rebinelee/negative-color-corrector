@@ -108,6 +108,7 @@ class Engine:
         """逐个返回导出模式与结果。对照组共享选点、色阶和偏色反馈。"""
         mode = self.config.debug.effective_weighting
         vlm_preview = self.config.debug.effective_vlm_preview
+        refine_points = self.config.debug.enabled and self.config.debug.refine_points
         # 检测输入位深，保持在原始范围处理
         float_max = image.max() if np.issubdtype(image.dtype, np.floating) else None
         if image.dtype == np.uint16 or (image.dtype == np.float32 and float_max > 255):
@@ -133,9 +134,9 @@ class Engine:
             if cached_preprocessed_jpeg is not None:
                 diagnostic(f"[Engine] 命中 VLM 预览缓存（{vlm_preview}）")
 
-        # 反相后无法可靠推断输入范围。只为未预校色的预览识别 0–1 浮点扫描。
+        # 反相后无法可靠推断输入范围。即使命中预览缓存，原图色差复核也需要此范围。
         normalized_preview = bool(
-            use_vlm_mask and cached_preprocessed_jpeg is None and vlm_preview != "heuristic"
+            use_vlm_mask and (refine_points or (cached_preprocessed_jpeg is None and vlm_preview != "heuristic"))
             and float_max is not None and float_max <= 1 and image.min() >= 0
         )
         event("preprocess", bit_depth=bit_depth, inverted=self.config.film_type == "negative",
@@ -169,7 +170,7 @@ class Engine:
                 "photo_key": photo_key,
                 "cached_preprocessed_jpeg": cached_preprocessed_jpeg,
                 "reference_weighting": mode,
-                "refine_points": self.config.debug.enabled and self.config.debug.refine_points,
+                "refine_points": refine_points,
             }
         mask_info = analyze_mask(img, vlm_config=vlm_cfg)
         diagnostic(f"[Engine] 色罩分析: {mask_info}")

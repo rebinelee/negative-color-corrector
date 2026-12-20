@@ -51,6 +51,40 @@ class MaskAnalyzerTests(unittest.TestCase):
                 self.assertEqual(result.neutral_points, (tuple(expected),))
                 self.assertEqual(response["regions"][0]["center"], center)
 
+    def test_refinement_checks_original_color_in_input_range(self):
+        # 模拟预览裁剪后通过初筛的平坦异色块。原点有噪声，但均值始终是 140。
+        center, candidate = [0.5, 0.5], [0.75, 0.5]
+        with patch.object(mask_analyzer, "_request_vlm_json", return_value={"regions": [{"center": center}]}), \
+             patch.object(mask_analyzer, "_local_candidate", return_value=candidate):
+            for limit in (255, 65535, 1):
+                cfg = dict(refine_points=True, max_val=65535 if limit == 65535 else 255,
+                           normalized_preview=limit == 1, sample_side_max=3)
+                for red, expected in [(1, center), (115, center), (117, candidate)]:
+                    with self.subTest(limit=limit, red=red):
+                        image = np.full((65, 65, 3), 140, dtype=np.float32)
+                        image[32, 31:34, 0] = [130, 140, 150]
+                        image[31:34, 47:50] = (red, 90, 90) if red == 1 else (red, 140, 140)
+                        image *= limit / 255
+                        result = mask_analyzer._vlm_find_neutral_gray(image, cfg)
+                        self.assertEqual(result.neutral_points, (tuple(expected),))
+
+    def test_refinement_reserves_original_and_accepted_pixels(self):
+        image = np.full((129, 129, 3), 120, dtype=np.float32)
+        image[64, [56, 72]] = 100
+        left, right = [56/128, 0.5], [72/128, 0.5]
+        middle = [0.5, 0.5]
+        # 不同归一化坐标在原图上都舍入到 (64, 64)。
+        same_pixel = [0.501, 0.5]
+        for second, candidates, expected in [
+            (right, [middle, same_pixel], [middle, right]),
+            (middle, [same_pixel, None], [left, middle]),
+        ]:
+            regions = [{"center": left}, {"center": second}, {"center": [0.25, 0.25]}]
+            with patch.object(mask_analyzer, "_request_vlm_json", return_value={"regions": regions}), \
+                 patch.object(mask_analyzer, "_local_candidate", side_effect=candidates + [None]):
+                result = mask_analyzer._vlm_find_neutral_gray(image, {"refine_points": True})
+                self.assertEqual(result.neutral_points, tuple(map(tuple, expected + [[0.25, 0.25]])))
+
     def test_find_gray_pixels_supports_16bit_images(self):
         image = np.full((20, 20, 3), 40000.0, dtype=np.float32)
 

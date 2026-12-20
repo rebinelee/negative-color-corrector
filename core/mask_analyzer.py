@@ -31,6 +31,7 @@ from .cache import (
 # 材质与位置，却能把缓存体积降到 4096/quality92 的数分之一。
 PREVIEW_MAX_EDGE = 2048
 PREVIEW_JPEG_QUALITY = 90
+MAX_REFINEMENT_DELTA = 24  # 以 8 位计，预览和原图都限制每个通道的均值变化。
 # 相对误差达到 3% 时，窗口的权重减半。平坦区域的质量系数最高为 1。
 SAMPLE_ERROR_HALF_WEIGHT = 0.03
 
@@ -257,7 +258,7 @@ def _local_candidate(preview: np.ndarray, center: list) -> Optional[list]:
                 continue
             mean, local_score = stats(cx, cy)
             local_score += 0.14 * distance
-            if local_score < best_score and np.max(np.abs(mean - base)) <= 24:
+            if local_score < best_score and np.max(np.abs(mean - base)) <= MAX_REFINEMENT_DELTA:
                 best_score = local_score
                 candidate = (origin + [dx, dy] / scale).tolist()
     return candidate
@@ -334,6 +335,14 @@ def _vlm_find_neutral_gray(image: np.ndarray, vlm_config: dict) -> Optional[Mask
         samples = []
         errors = []
         valid_regions = []
+        if search_preview is not None:
+            # 预留所有原点，避免先处理的点占用后续点在复核失败时要保留的位置。
+            reserved = {
+                _sample_pixel(image, r["center"]) for r in regions
+                if isinstance(r, dict) and isinstance(r.get("center"), list)
+            }
+            sample_range = 1.0 if vlm_config.get("normalized_preview") else _image_max(image, vlm_config)
+
         for index, region in enumerate(regions, 1):
             if not isinstance(region, dict):
                 event("rejected", region=index, reason="无效区域")
@@ -346,11 +355,19 @@ def _vlm_find_neutral_gray(image: np.ndarray, vlm_config: dict) -> Optional[Mask
             if sample_res is not None and search_preview is not None:
                 candidate = _local_candidate(search_preview, center)
                 trial = sample_at(candidate) if candidate is not None else None
-                accepted = trial is not None and trial[2] < sample_res[2]
+                # 预览的色阶裁剪和 JPEG 压缩可能掩盖原图上的跨色块移动。
+                pixel = _sample_pixel(image, candidate) if trial is not None else None
+                conflict = pixel is not None and pixel in reserved
+                delta = None
+                if trial is not None:
+                    delta = float(np.max(np.abs(trial[0] - sample_res[0]))) * 255 / sample_range
+                accepted = (trial is not None and not conflict and delta <= MAX_REFINEMENT_DELTA
+                            and trial[2] < sample_res[2])
                 event("point_refinement", region=index, original=center, candidate=candidate,
                       original_error=sample_res[2], candidate_error=trial[2] if trial else None,
-                      accepted=accepted)
+                      max_channel_delta_8bit=delta, pixel_conflict=conflict, accepted=accepted)
                 if accepted:
+                    reserved.add(pixel)
                     center = candidate
                     region = dict(region, center=center)
                     sample_res = trial
@@ -449,12 +466,17 @@ def _restore_vlm_rgb(rgb: np.ndarray, image_max: float) -> np.ndarray:
     return np.clip(values, 0, image_max)
 
 
-def _prepare_vlm_preview(image: np.ndarray, vlm_config: dict) -> np.ndarray:
-    """从全分辨率正像生成选点预览，始终保留正像用于实际取样。"""
-    mode = vlm_config.get("vlm_preview", "heuristic")
+def _image_max(image: np.ndarray, vlm_config: dict) -> float:
     max_val = vlm_config.get("max_val")
     if max_val is None:
         max_val = 65535.0 if image.dtype == np.uint16 or float(np.max(image)) > 255.0 else 255.0
+    return max_val
+
+
+def _prepare_vlm_preview(image: np.ndarray, vlm_config: dict) -> np.ndarray:
+    """从全分辨率正像生成选点预览，始终保留正像用于实际取样。"""
+    mode = vlm_config.get("vlm_preview", "heuristic")
+    max_val = _image_max(image, vlm_config)
     if mode in ("invert", "original"):
         negative = vlm_config.get("film_type", "negative") == "negative"
         normalized = vlm_config.get("normalized_preview", False)
@@ -502,12 +524,8 @@ def _prepare_vlm_preview(image: np.ndarray, vlm_config: dict) -> np.ndarray:
     return np.clip(preview / max_val * 255.0, 0, 255).astype(np.uint8)
 
 
-def _sample_neighborhood(
-    image: np.ndarray,
-    center: list,
-    radius: int = 1,
-) -> Optional[np.ndarray]:
-    """从原始图像按中心坐标采样至少 3x3 邻域均值。"""
+def _sample_pixel(image: np.ndarray, center: list) -> Optional[tuple[int, int]]:
+    """取样和冲突检测共用同一套原图像素坐标。"""
     if len(center) != 2:
         return None
     try:
@@ -518,8 +536,20 @@ def _sample_neighborhood(
         return None
 
     h, w = image.shape[:2]
-    x = min(w - 1, max(0, int(round(x_norm * (w - 1)))))
-    y = min(h - 1, max(0, int(round(y_norm * (h - 1)))))
+    return round(x_norm * (w - 1)), round(y_norm * (h - 1))
+
+
+def _sample_neighborhood(
+    image: np.ndarray,
+    center: list,
+    radius: int = 1,
+) -> Optional[np.ndarray]:
+    """从原始图像按中心坐标采样至少 3x3 邻域均值。"""
+    pixel = _sample_pixel(image, center)
+    if pixel is None:
+        return None
+    x, y = pixel
+    h, w = image.shape[:2]
     if x < radius or x >= w - radius or y < radius or y >= h - radius:
         return None
     x0, x1 = max(0, x - radius), min(w, x + radius + 1)
@@ -543,18 +573,11 @@ def _sample_neighborhood_adaptive(
 
     返回 (ref_rgb, 选中的半径 r, 总相对误差)；全部候选越界时返回 None。
     """
-    if len(center) != 2:
+    pixel = _sample_pixel(image, center)
+    if pixel is None:
         return None
-    try:
-        x_norm, y_norm = float(center[0]), float(center[1])
-    except (TypeError, ValueError):
-        return None
-    if not (0.0 <= x_norm <= 1.0 and 0.0 <= y_norm <= 1.0):
-        return None
-
+    cx, cy = pixel
     h, w = image.shape[:2]
-    cx = min(w - 1, max(0, int(round(x_norm * (w - 1)))))
-    cy = min(h - 1, max(0, int(round(y_norm * (h - 1)))))
 
     best_tot: Optional[float] = None
     best_r: Optional[int] = None

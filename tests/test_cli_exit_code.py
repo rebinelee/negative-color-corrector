@@ -30,17 +30,26 @@ class CliExitCodeTests(unittest.TestCase):
         return subprocess.run(
             [sys.executable, "-B", str(script), *args, "-w", "none"],
             cwd=self.root, capture_output=True, encoding="utf-8", timeout=30,
-            env=dict(os.environ, NCC_CONFIG_PATH=str(self.config), PYTHONIOENCODING="utf-8"),
+            env=dict(os.environ, NCC_CONFIG_PATH=str(self.config), PYTHONIOENCODING="utf-8",
+                     OPENROUTER_API_KEY="", OPENAI_API_KEY="", GEMINI_API_KEY="",
+                     DEEPSEEK_API_KEY="", NCC_API_KEY=""),
         )
 
     def test_refinement_cli_override_and_suffix(self):
-        self.config.write_text('{detector:{mode:"heuristic"},debug:{enabled:true,refine_points:true}}')
+        self.config.write_text("""{
+            detector: {mode: 'heuristic', provider: 'ollama'},
+            debug: {enabled: true, refine_points: true},
+        }""", encoding="utf-8")
         for args, suffix in [([], "_debug_equal_refined"), (["--no-refine-points"], "_debug_equal"),
                              (["--refine-points", "--vlm-preview", "invert"], "_debug_equal_invert_refined"),
                              (["--no-debug"], "")]:
             result = self.cli("good.png", *args)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue((self.output.parent / f"good{suffix}.png").exists())
+            if suffix:
+                log = (self.output.parent / f"good{suffix}.log").read_text(encoding="utf-8")
+                entries = map(json.loads, log.splitlines())
+                self.assertFalse(next(e for e in entries if e["event"] == "preprocess")["vlm_enabled"])
 
     def test_success(self):
         result = self.cli("good.png")
