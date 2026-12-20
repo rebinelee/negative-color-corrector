@@ -24,6 +24,33 @@ class MaskAnalyzerTests(unittest.TestCase):
         self._cache_env.stop()
         self._cache_dir.cleanup()
 
+    def test_local_candidate_limits_displacement_and_rejects_color_change(self):
+        preview = np.full((65, 65, 3), 120, dtype=np.uint8)
+        center = [0.5, 0.5]
+        self.assertIsNone(mask_analyzer._local_candidate(preview, center))
+        self.assertIsNone(mask_analyzer._local_candidate(preview, [0.02, 0.5]))
+        preview[32, 32] = 0
+        shifted = mask_analyzer._local_candidate(preview, center)
+        distance = np.linalg.norm((np.array(shifted) - center) * 64)
+        self.assertGreater(distance, 6)
+        self.assertLessEqual(distance, 16)
+        # 邻近的中性背景再平坦，也不能代替原点所在的纯色纸面。
+        preview[26:39, 26:39] = [220, 120, 120]
+        self.assertIsNone(mask_analyzer._local_candidate(preview, center))
+
+    def test_refinement_requires_lower_full_resolution_error(self):
+        image = np.full((65, 65, 3), 100, dtype=np.float32)
+        center = [0.5, 0.5]
+        candidate = [0.5, 0.75]
+        response = {"regions": [{"center": center}]}
+        with patch.object(mask_analyzer, "_request_vlm_json", return_value=response), \
+             patch.object(mask_analyzer, "_local_candidate", return_value=candidate):
+            for old, new, expected in [(100, 100, center), (100, 0, center), (0, 100, candidate)]:
+                image[32, 32], image[48, 32] = old, new
+                result = mask_analyzer._vlm_find_neutral_gray(image, {"refine_points": True})
+                self.assertEqual(result.neutral_points, (tuple(expected),))
+                self.assertEqual(response["regions"][0]["center"], center)
+
     def test_find_gray_pixels_supports_16bit_images(self):
         image = np.full((20, 20, 3), 40000.0, dtype=np.float32)
 

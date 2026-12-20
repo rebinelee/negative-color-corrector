@@ -33,6 +33,15 @@ class CliExitCodeTests(unittest.TestCase):
             env=dict(os.environ, NCC_CONFIG_PATH=str(self.config), PYTHONIOENCODING="utf-8"),
         )
 
+    def test_refinement_cli_override_and_suffix(self):
+        self.config.write_text('{detector:{mode:"heuristic"},debug:{enabled:true,refine_points:true}}')
+        for args, suffix in [([], "_debug_equal_refined"), (["--no-refine-points"], "_debug_equal"),
+                             (["--refine-points", "--vlm-preview", "invert"], "_debug_equal_invert_refined"),
+                             (["--no-debug"], "")]:
+            result = self.cli("good.png", *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((self.output.parent / f"good{suffix}.png").exists())
+
     def test_success(self):
         result = self.cli("good.png")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -50,7 +59,7 @@ class CliExitCodeTests(unittest.TestCase):
         log = (folder / "good_debug_equal.log").read_text(encoding="utf-8")
         entries = [json.loads(line) for line in log.splitlines()]
         self.assertEqual(entries[0]["config"]["debug"], {
-            "enabled": True, "reference_weighting": "equal", "vlm_preview": "heuristic",
+            "enabled": True, "reference_weighting": "equal", "vlm_preview": "heuristic", "refine_points": False,
         })
         self.assertEqual(entries[-1]["event"], "complete")
 

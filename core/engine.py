@@ -169,6 +169,7 @@ class Engine:
                 "photo_key": photo_key,
                 "cached_preprocessed_jpeg": cached_preprocessed_jpeg,
                 "reference_weighting": mode,
+                "refine_points": self.config.debug.enabled and self.config.debug.refine_points,
             }
         mask_info = analyze_mask(img, vlm_config=vlm_cfg)
         diagnostic(f"[Engine] 色罩分析: {mask_info}")

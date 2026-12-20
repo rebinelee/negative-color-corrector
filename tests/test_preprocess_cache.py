@@ -201,6 +201,34 @@ class PreprocessCacheTests(unittest.TestCase):
         for mode, expected in (("invert", 255 - pixels), ("original", pixels)):
             self.assertEqual(previews[mode].kwargs["image_b64"], _encode_image(expected, quality=90))
 
+    def test_refinement_uses_heuristic_preview_without_changing_model_input(self):
+        pixels = np.random.default_rng(42).integers(40, 200, (65, 65, 3), dtype=np.uint8)
+        pixels[16:49, 16:49] = 120
+        pixels[32, 32] = 0
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, NCC_CACHE_DIR=tmp, NCC_DISABLE_CACHE=""), \
+             patch("core.mask_analyzer._request_vlm_json",
+                   return_value={"regions": [{"center": [0.5, 0.5]}]}) as request:
+            for mode in ("heuristic", "invert", "original"):
+                for enabled, refine in [(True, False), (True, True), (True, True), (False, True)]:
+                    cfg = CorrectionConfig(vlm_api_key="test", warmth_style="none",
+                                           debug=DebugConfig(enabled=enabled, vlm_preview=mode,
+                                                             refine_points=refine))
+                    result = Engine(cfg).correct(pixels)
+                    points = result.mask_info.neutral_points
+                    if not refine:
+                        before = request.call_args
+                    if enabled and refine:
+                        self.assertEqual(request.call_args, before)
+                        self.assertNotEqual(points, ((0.5, 0.5),))
+                        if mode == "heuristic":
+                            expected = points
+                        self.assertEqual(points, expected)
+                    else:
+                        self.assertEqual(points, ((0.5, 0.5),))
+            self.assertEqual(_db_entry_count(tmp), 3)
+            self.assertEqual(request.call_count, 12)
+
     def test_engine_checks_cache_before_inversion(self):
         image = np.full((8, 8, 3), 128, dtype=np.uint8)
         events = []

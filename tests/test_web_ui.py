@@ -348,6 +348,12 @@ class WebPipelineTests(unittest.TestCase):
                                           read_rgb(pairs[1].target))
         self.assertEqual(self.config.read_bytes(), saved)
 
+    def test_refinement_web_override(self):
+        for value, suffix in [("on", "_refined"), ("off", "")]:
+            pairs, report = self.web(debug_enabled="on", refine_points=value)
+            self.assertEqual(Path(pairs[0].target).name, f"scan_debug_equal{suffix}.png")
+            self.assertEqual("参考点局部优化开启" in report, value == "on")
+
     def test_debug_batch_duplicate_names_and_archive(self):
         batch = BatchDownloads()
         pairs, report = correct_files([self.source, self.source], PipelineOptions(debug_enabled=True, reference_weighting="both"),

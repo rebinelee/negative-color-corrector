@@ -432,11 +432,12 @@ CLI 和 Web UI 调用视觉模型定位中性灰、判断偏色时，均使用 `
     enabled: true,
     reference_weighting: "equal", // 默认等权，可改为 weighted 或 both
     vlm_preview: "heuristic", // 默认启发式初步校色，可改为 invert 或 original
+    refine_points: false, // VLM 参考点局部优化，默认关闭
   },
 }
 ```
 
-CLI 用 `--debug` 开启、`--no-debug` 关闭。Web UI 的「Debug」面板可设置总开关、VLM 选点预览和参考点合并方式。各项独立继承配置，临时修改只对本批次生效。单独指定预览或合并方式不会开启 Debug。
+CLI 用 `--debug` 开启、`--no-debug` 关闭。Web UI 的「Debug」面板可设置总开关、VLM 选点预览、参考点局部优化和合并方式。各项独立继承配置，临时修改只对本批次生效。单独设置调试选项不会开启 Debug。
 
 #### VLM 选点预览
 
@@ -456,6 +457,18 @@ python main.py IMG308.tif -w none --debug --vlm-preview original
 三种模式都发送 8 位 JPEG 预览，提示词会说明图像处理方式。正片始终跳过反色，`invert` 与 `original` 发出相同的正片图像。这两种模式会将像素范围在 0–1 的浮点 TIFF 映射到 0–255。切换预览可能改变模型选点，实际取样、正式校色和最终偏色检测仍沿用原流程。未启用 VLM 选点时，预览设置不影响校色。
 
 可与 `--reference-weighting both` 组合使用。非默认模式的图片、日志和 ZIP 文件名都会附加 `_invert` 或 `_original`。
+
+#### 参考点局部优化（16 px + 原图复核）
+
+开启 Debug 后，在 Web UI 的「参考点局部优化」选择「开启」，或使用以下命令。用 `--no-refine-points` 可临时关闭配置文件中的 `debug.refine_points`。
+
+```bash
+python main.py IMG308.tif -w none --debug --refine-points --reference-weighting both
+```
+
+模型仍按所选预览方式定位。程序在本机用启发式初步校色 JPEG（最长边 2048 px）搜索每个有效参考点周围 16 px 内的候选位置，无需额外调用模型。每隔 2 px 比较 13×13 窗口的平坦度、色差和移动距离。只有各通道均值变化不超过 24 级、综合评分降低超过 10%，且全分辨率原图上的自适应采样误差也降低时，才移动参考点。误差降低只表示采样更稳定，不能保证材质为中性色。
+
+等权和加权共用复核后的坐标。日志中的 `point_refinement` 记录原点、候选点、误差和是否采纳。没有有效 VLM 选点时沿用原有回退流程。开启此选项后，调试文件名追加 `_refined`，例如 `IMG308_debug_weighted_invert_refined.tif`。
 
 #### 中性灰参考点对照
 

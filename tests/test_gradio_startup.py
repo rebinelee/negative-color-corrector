@@ -48,11 +48,14 @@ class GradioStartupTests(unittest.TestCase):
 
             async def check():
                 state = SessionState(demo)
-                for bundle, override, preview in ((True, None, None), (True, "weighted", "invert"),
-                                                  (False, None, "original")):
-                    with self.subTest(bundle=bundle, override=override, preview=preview):
+                for bundle, override, preview, refine in (
+                    (True, None, None, None), (True, "weighted", "invert", "off"),
+                    (False, None, "original", None), (True, None, "original", "on"),
+                ):
+                    with self.subTest(bundle=bundle, override=override, preview=preview, refine=refine):
                         values = {files._id: payload, controls["批量处理时同时生成 ZIP"]._id: bundle,
                                   controls["参考点合并方式"]._id: override,
+                                  controls["参考点局部优化"]._id: refine,
                                   controls["VLM 选点预览"]._id: preview}
                         inputs = [values.get(i) for i in deps[event]["inputs"]]
                         result = await demo.process_api(event, inputs, state=state)
@@ -60,6 +63,8 @@ class GradioStartupTests(unittest.TestCase):
                         self.assertIn("完成 0/2 张", data[8])
                         paths = [Path(item["path"]) for item in data[7]["value"]]
                         mode = (override or "both") + (f"_{preview}" if preview else "")
+                        if refine == "on":
+                            mode += "_refined"
                         names = [f"{stem}_debug_{mode}.log" for stem in ("a", "b")]
                         if bundle:
                             archive = paths.pop(0)

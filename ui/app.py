@@ -111,7 +111,7 @@ def _options(values: dict) -> PipelineOptions:
         overrides[name] = value
     if overrides.pop("default_base", False):
         overrides.setdefault("api_base", "")
-    for name in ("warmth_enabled", "debug_enabled"):
+    for name in ("warmth_enabled", "debug_enabled", "refine_points"):
         if name in overrides:
             overrides[name] = overrides[name] == "on"
     return PipelineOptions(**overrides)
@@ -133,6 +133,8 @@ def _config_summary() -> str:
                   f"模型请求超时 {cfg.vlm_timeout} 秒")
         if cfg.debug.enabled:
             summary += f"　/　Debug 开启 · 参考点 {cfg.debug.reference_weighting} · VLM 预览 {cfg.debug.vlm_preview}"
+            if cfg.debug.refine_points:
+                summary += " · 参考点局部优化（16 px + 原图复核）"
         if warning:
             summary += f"　{warning}"
     except (OSError, ValueError, TypeError) as exc:
@@ -207,6 +209,8 @@ def _controls(gr):
         choice("vlm_preview", "VLM 选点预览", [
             ("启发式初步校色", "heuristic"), ("仅反色", "invert"), ("原图（不反色）", "original"),
         ], info="仅 Debug 开启时生效。只改变中性灰选点用的预览图。正片始终跳过反色。")
+        choice("refine_points", "参考点局部优化", [("开启", "on"), ("关闭", "off")],
+               info="仅 Debug 开启时生效。在初步校色预览上搜索 16 px，原图采样误差降低才移动。无需额外模型请求。")
         choice("reference_weighting", "参考点合并方式", [
             ("等权", "equal"), ("加权", "weighted"), ("同时导出两版", "both"),
         ], info="仅 Debug 开启时生效，默认等权。导出两版时共用选点、色阶和偏色反馈。")

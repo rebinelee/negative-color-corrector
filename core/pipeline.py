@@ -28,6 +28,7 @@ class PipelineOptions:
     debug_enabled: Optional[bool] = None
     reference_weighting: Optional[str] = None
     vlm_preview: Optional[str] = None
+    refine_points: Optional[bool] = None
 
 
 def resolve_vlm(options: PipelineOptions, cfg: AppConfig, cfg_mgr: ConfigManager,
@@ -114,10 +115,13 @@ def build_correction_config(
     debug = DebugConfig(
         enabled=use(options.debug_enabled, cfg.debug.enabled),
         reference_weighting=use(options.reference_weighting, cfg.debug.reference_weighting),
+        refine_points=use(options.refine_points, cfg.debug.refine_points),
         vlm_preview=use(options.vlm_preview, cfg.debug.vlm_preview),
     )
     if not debug.enabled and (
-        options.reference_weighting in ("weighted", "both") or options.vlm_preview in ("invert", "original")
+        options.reference_weighting in ("weighted", "both")
+        or options.refine_points
+        or options.vlm_preview in ("invert", "original")
     ):
         warning = (warning + "\nDebug 已关闭，本次忽略调试选项，使用默认预览、等权校色并沿用原文件名。").strip()
 

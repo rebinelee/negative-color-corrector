@@ -83,6 +83,8 @@ def main():
                         help="Debug 总开关。开启后每张图记录完整日志，文件名标记调试配置")
     parser.add_argument("--reference-weighting", choices=REFERENCE_WEIGHTINGS,
                         help="仅 Debug 开启时生效。中性灰参考点按 equal 等权、weighted 加权或 both 同时导出两版")
+    parser.add_argument("--refine-points", action=argparse.BooleanOptionalAction, default=None,
+                        help="仅 Debug 开启时生效。在 16 px 内优化 VLM 参考点并用原图复核")
     parser.add_argument("--vlm-preview", choices=VLM_PREVIEW_MODES,
                         help="仅 Debug 开启时生效。VLM 选点预览用 heuristic 启发式初步校色、"
                              "invert 仅反色（负片）或 original 不反色")
@@ -179,6 +181,7 @@ def _run_cli(args) -> int:
         debug_enabled=args.debug,
         reference_weighting=args.reference_weighting,
         vlm_preview=args.vlm_preview,
+        refine_points=args.refine_points,
     )
     try:
         config, warning = build_correction_config(ConfigManager(), options)

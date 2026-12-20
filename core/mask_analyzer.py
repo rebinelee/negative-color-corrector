@@ -11,8 +11,10 @@
 
 from dataclasses import dataclass, field
 import base64
+import io
 import json
 import numpy as np
+from PIL import Image
 from .debug_log import diagnostic, event
 from typing import Optional
 
@@ -219,13 +221,53 @@ Return 1-3 credible regions. Return {{"regions": []}} only when no credible
     neutral reference exists."""
 
 
+def _preview_jpeg(image: np.ndarray, config: dict) -> bytes:
+    from .cast_detector import _encode_image_bytes
+
+    return _encode_image_bytes(
+        _prepare_vlm_preview(image, config),
+        max_edge=PREVIEW_MAX_EDGE, quality=PREVIEW_JPEG_QUALITY,
+    )
+
+
+def _local_candidate(preview: np.ndarray, center: list) -> Optional[list]:
+    """在预览的 16 px 圆内找平坦、近中性且与原点颜色相近的 13×13 窗口。"""
+    scale = np.array(preview.shape[1::-1]) - 1
+    origin = np.asarray(center, dtype=float)
+    x, y = np.rint(origin * scale).astype(int)
+    if min(x, y, scale[0] - x, scale[1] - y) < 6:
+        return None
+
+    def stats(cx, cy):
+        tile = preview[cy-6:cy+7, cx-6:cx+7].astype(np.float32)
+        mean = tile.mean(axis=(0, 1))
+        return mean, tile.std(axis=(0, 1)).mean() + 0.15 * np.ptp(mean)
+
+    base, score = stats(x, y)
+    # 抑制微小收益引起的漂移。每通道均值变化最多 24 级，评分至少改善 10%。
+    best_score = score * 0.90
+    candidate = None
+    for dy in range(-16, 17, 2):
+        for dx in range(-16, 17, 2):
+            distance = np.hypot(dx, dy)
+            if not 0 < distance <= 16:
+                continue
+            cx, cy = x + dx, y + dy
+            if min(cx, cy, scale[0] - cx, scale[1] - cy) < 6:
+                continue
+            mean, local_score = stats(cx, cy)
+            local_score += 0.14 * distance
+            if local_score < best_score and np.max(np.abs(mean - base)) <= 24:
+                best_score = local_score
+                candidate = (origin + [dx, dy] / scale).tolist()
+    return candidate
+
+
 def _vlm_find_neutral_gray(image: np.ndarray, vlm_config: dict) -> Optional[MaskResult]:
     """用 VLM 识别图中可能的中性灰区域，采样其 RGB 作为参考点。
 
     VLM 失败或没有返回有效区域时返回 None。
     """
-    from .cast_detector import _encode_image_bytes
-
     preview_mode = vlm_config.get("vlm_preview", "heuristic")
     negative = vlm_config.get("film_type", "negative") == "negative"
     try:
@@ -248,16 +290,9 @@ def _vlm_find_neutral_gray(image: np.ndarray, vlm_config: dict) -> Optional[Mask
             if cached_jpeg is not None:
                 diagnostic("[MaskAnalyzer] 命中预处理缓存")
 
-        if cached_jpeg is not None:
-            img_b64 = base64.b64encode(cached_jpeg).decode("utf-8")
-        else:
-            img_for_vlm = _prepare_vlm_preview(image, vlm_config)
-            jpeg_bytes = _encode_image_bytes(
-                img_for_vlm,
-                max_edge=PREVIEW_MAX_EDGE,
-                quality=PREVIEW_JPEG_QUALITY,
-            )
-            img_b64 = base64.b64encode(jpeg_bytes).decode("utf-8")
+        jpeg_bytes = cached_jpeg
+        if jpeg_bytes is None:
+            jpeg_bytes = _preview_jpeg(image, vlm_config)
             if use_cache:
                 stored = store_preprocessed_jpeg(photo_key, jpeg_bytes)
                 if stored:
@@ -268,7 +303,7 @@ def _vlm_find_neutral_gray(image: np.ndarray, vlm_config: dict) -> Optional[Mask
             api_key=vlm_config.get("api_key", ""),
             model=vlm_config.get("model", "openai/gpt-4o-mini"),
             prompt=_neutral_gray_prompt(preview_mode, negative),
-            image_b64=img_b64,
+            image_b64=base64.b64encode(jpeg_bytes).decode("utf-8"),
             timeout=vlm_config.get("timeout", 30),
             reasoning_effort=vlm_config.get("reasoning_effort", "auto"),
         )
@@ -277,6 +312,24 @@ def _vlm_find_neutral_gray(image: np.ndarray, vlm_config: dict) -> Optional[Mask
         if not regions:
             diagnostic("[MaskAnalyzer] VLM 中性灰检测未返回有效区域")
             return None
+
+        search_preview = None
+        if vlm_config.get("refine_points"):
+            # 各种模型输入共用相同的搜索基准，不改变发给模型的图像或缓存键。
+            try:
+                if preview_mode != "heuristic":
+                    jpeg_bytes = _preview_jpeg(image, dict(vlm_config, vlm_preview="heuristic"))
+                with Image.open(io.BytesIO(jpeg_bytes)) as preview:
+                    search_preview = np.asarray(preview.convert("RGB"))
+            except (OSError, ValueError) as exc:
+                event("refinement_skipped", reason=str(exc))
+
+        def sample_at(point):
+            return _sample_neighborhood_adaptive(
+                image, point,
+                side_min=vlm_config.get("sample_side_min", 3),
+                side_max=vlm_config.get("sample_side_max", 11),
+            )
 
         samples = []
         errors = []
@@ -289,11 +342,18 @@ def _vlm_find_neutral_gray(image: np.ndarray, vlm_config: dict) -> Optional[Mask
             if not isinstance(center, list) or len(center) != 2:
                 event("rejected", region=index, reason="缺少有效中心坐标")
                 continue
-            sample_res = _sample_neighborhood_adaptive(
-                image, center,
-                side_min=vlm_config.get("sample_side_min", 3),
-                side_max=vlm_config.get("sample_side_max", 11),
-            )
+            sample_res = sample_at(center)
+            if sample_res is not None and search_preview is not None:
+                candidate = _local_candidate(search_preview, center)
+                trial = sample_at(candidate) if candidate is not None else None
+                accepted = trial is not None and trial[2] < sample_res[2]
+                event("point_refinement", region=index, original=center, candidate=candidate,
+                      original_error=sample_res[2], candidate_error=trial[2] if trial else None,
+                      accepted=accepted)
+                if accepted:
+                    center = candidate
+                    region = dict(region, center=center)
+                    sample_res = trial
             if sample_res is not None:
                 sample, chosen_r, error = sample_res
                 samples.append(sample)
