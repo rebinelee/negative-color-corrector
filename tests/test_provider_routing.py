@@ -1,5 +1,7 @@
+import json
 import os
 import unittest
+from dataclasses import asdict
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -218,10 +220,11 @@ class ProviderRoutingTests(unittest.TestCase):
         source = Path(folder) / "input.jpg"
         output = Path(folder) / "output.jpg"
         Image.new("RGB", (64, 64), (90, 100, 110)).save(source)
-        self.manager.load.return_value = self.cfg
+        config = Path(folder) / "config.json5"
+        config.write_text(json.dumps(asdict(self.cfg)), encoding="utf-8")
         argv = ["main.py", str(source), "-o", str(output), *args]
-        with patch.dict(os.environ, NCC_CACHE_DIR=folder), \
-                patch("core.ConfigManager", return_value=self.manager), \
+        with patch.dict(os.environ, NCC_CACHE_DIR=folder, NCC_CONFIG_PATH=str(config)), \
+                patch("core.ConfigManager.get_api_key", self.manager.get_api_key), \
                 patch("sys.argv", argv), patch("sys.stdout", new_callable=StringIO) as stdout, \
                 patch("sys.stderr", new_callable=StringIO) as stderr:
             main()

@@ -61,6 +61,21 @@ class WarmthCliTests(unittest.TestCase):
                 self.assertEqual("暖调: none" in console, mid == (128, 128, 128))
                 self.assertEqual(self.path.read_bytes(), saved)
 
+    def test_cli_overrides_invalid_saved_fields_before_validation(self):
+        for invalid, flags, expected in [
+            ("warmth_strength: 3", ["-s", "1", "-w", "natural"], "natural × 1"),
+            ("warmth_style: 'natrual'", ["-w", "none"], "none"),
+            ("warmth_enabled: 'false'", ["--disable-warmth"], "none"),
+        ]:
+            with self.subTest(invalid=invalid), patch("main.save_image") as save:
+                saved = "{detector:{provider:'local'}, correction:{" + invalid + "}}"
+                self.path.write_text(saved, encoding="utf-8")
+                self.assertIn(f"暖调: {expected}", self.cli(*flags))
+                save.assert_called_once()
+                self.assertEqual(self.path.read_text(encoding="utf-8"), saved)
+                with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+                    self.cli()
+
     def test_bad_strength_rejected_before_decoding(self):
         for value in ("-1", "2.1", "nan", "inf"):
             with self.subTest(value=value), patch("main.load_image") as load, \
@@ -133,6 +148,27 @@ class WarmthOrderTests(unittest.TestCase):
         result = Engine(config).correct(pixels)
         self.assertGreater(result.iterations, 0)
         self.assertLess(np.ptp(result.image[20, 20]), 100)
+
+    def test_dark_gray_sample_switch_stops_on_warm_to_cyan_reversal(self):
+        # 首轮压红使暗部候选的均值降至 30，下一轮会回退到偏青的全图均值。
+        pixels = np.full((128, 128, 3), [80, 160, 160], dtype=np.uint16) * 257
+        pixels[65:68] = np.array([69.1, 20.95, 2.1]) * 257
+        pixels[65] = np.array([68.1, 20.95, 3.1]) * 257
+        pixels[:20], pixels[-3:] = 65535, 0
+        config = CorrectionConfig(film_type="positive", detector_mode="heuristic")
+        result = Engine(config).correct(pixels)
+        self.assertEqual((result.iterations, result.final_cast.cast_type), (2, "cyan"))
+        config.max_iterations = 1
+        first = Engine(config).correct(pixels)
+        self.assertEqual(first.final_cast.cast_type, "warm")
+        np.testing.assert_array_equal(result.image, first.image)
+
+    def test_cyan_to_warm_also_stops_before_second_adjustment(self):
+        detector = Mock()
+        detector.detect.side_effect = [CastResult(name, 0.5, 1, 1) for name in ("cyan", "warm")]
+        steps = []
+        Engine()._heuristic_feedback(detector, gray_ramp().astype(np.float32), 255, steps)
+        self.assertEqual(len(steps), 1)
 
     def test_feedback_steps_are_bounded_and_proportional(self):
         engine = Engine()

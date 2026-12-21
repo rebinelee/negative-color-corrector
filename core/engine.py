@@ -344,7 +344,8 @@ class Engine:
                 break
 
             direction_pairs = {
-                "warm": ["cool", "blue"],
+                "warm": ["cool", "blue", "cyan"],
+                "cyan": ["warm"],
                 "cool": ["warm", "yellow"],
                 "yellow": ["blue", "cool"],
                 "blue": ["yellow", "warm"],

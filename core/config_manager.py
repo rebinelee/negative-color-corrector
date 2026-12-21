@@ -348,8 +348,8 @@ class ConfigManager:
 
     # ── 加载 ──
 
-    def load(self) -> AppConfig:
-        """加载配置文件（如果文件不存在则使用默认值）"""
+    def load(self, *, correction_overrides: Optional[dict] = None) -> AppConfig:
+        """加载配置，在校验前合并本次校色覆盖项，保留文件原始内容。"""
         path = Path(self.config_path)
 
         if path.exists():
@@ -361,7 +361,7 @@ class ConfigManager:
             print(f"[Config] 可创建配置文件: {self.config_path}")
             self._raw_data = {}
 
-        self._app_config = self._build_config(self._raw_data)
+        self._app_config = self._build_config(self._raw_data, correction_overrides)
         return self._app_config
 
     def init_default_config(self) -> str:
@@ -471,7 +471,7 @@ class ConfigManager:
 
     # ── 内部构建 ──
 
-    def _build_config(self, data: dict) -> AppConfig:
+    def _build_config(self, data: dict, correction_overrides: Optional[dict] = None) -> AppConfig:
         """从 dict 构建 AppConfig"""
 
         for section in ("providers", "detector", "correction", "debug"):
@@ -479,7 +479,7 @@ class ConfigManager:
                 raise ValueError(f"config.json5 中的 {section} 必须是对象")
         providers_data = data.get("providers", {})
         detector_data = data.get("detector", {})
-        correction_data = data.get("correction", {})
+        correction_data = {**data.get("correction", {}), **(correction_overrides or {})}
         debug_data = data.get("debug", {})
         local_api_key = providers_data.get("local_api_key")
         if local_api_key is None:
