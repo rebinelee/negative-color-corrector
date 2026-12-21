@@ -2,22 +2,21 @@
 校色引擎主入口 — Engine
 
 整合所有模块：
-  反相 → 色罩分析 → 通道补偿 → 智能色阶 → 暖调控制 → AI检测(闭环)
+  反相 → 色罩分析 → 通道补偿 → 智能色阶 → 偏色检测与修正 → 暖调控制
 """
 
 from dataclasses import asdict, dataclass, field, replace
 from typing import Iterator, Literal, Optional
 import numpy as np
 from .debug_log import diagnostic, event, record_result
-from PIL import Image
 
 from .config_manager import DebugConfig
 from .invert import invert
 from .mask_analyzer import analyze_mask, MaskResult
 from .channel_comp import apply_channel_compensation, manual_compensation
 from .auto_levels import level_bounds, apply_levels
-from .warmth import apply_warmth, WarmthStyle
-from .cast_detector import DetectorFactory, CastDetector, CastResult
+from .warmth import apply_warmth, validate_warmth, WarmthStyle
+from .cast_detector import CAST_AXES, DetectorFactory, CastDetector, CastResult
 from .cache import (
     build_photo_cache_key,
     cache_enabled,
@@ -26,6 +25,7 @@ from .cache import (
 
 
 MAX_FEEDBACK_ITERATIONS = 10
+MAX_FEEDBACK_ADJUSTMENT = 0.03
 # VLM 约定返回 1–3 个点。仅限制预览查找表的分配，综合校色仍使用全部有效点。
 MAX_POINT_PREVIEWS = 3
 
@@ -51,7 +51,15 @@ class CorrectionConfig:
     debug: DebugConfig = field(default_factory=DebugConfig)
 
     def __post_init__(self):
+        validate_warmth(self.warmth_style, self.warmth_strength, self.warmth_enabled)
         self.max_iterations = max(0, min(self.max_iterations, MAX_FEEDBACK_ITERATIONS))
+
+    @property
+    def effective_warmth_style(self) -> WarmthStyle:
+        """实际叠加的风格。只有显式风格 none 会同时关闭偏色检测。"""
+        if not self.warmth_enabled or self.warmth_strength == 0:
+            return "none"
+        return self.warmth_style
 
 
 @dataclass
@@ -60,7 +68,7 @@ class CorrectionResult:
     image: np.ndarray           # 校色后的 RGB 图像
     mask_info: MaskResult       # 色罩分析信息
     iterations: int             # AI反馈迭代次数
-    final_cast: Optional[CastResult]  # 复用其他版本反馈时没有独立检测结论
+    final_cast: Optional[CastResult]  # 叠加风格前的末次检测值，未独立检测时为 None
     warm_style: str             # 使用的暖调风格
     detector_warning: str = ""  # 检测器回退警告（非空表示降级）
     bit_depth: int = 8          # 输出位深（8 或 16）
@@ -196,25 +204,12 @@ class Engine:
         img = apply_levels(img, bounds, max_val)
         diagnostic("[Engine] 智能色阶完成")
 
-        # ── Step 5: 暖调控制 ──
-        if self.config.warmth_enabled:
-            img = apply_warmth(img, style=self.config.warmth_style,
-                               strength=self.config.warmth_strength,
-                               max_val=max_val)
-            applied_warmth_style = self.config.warmth_style
-            diagnostic(f"[Engine] 暖调完成: {applied_warmth_style}")
-        else:
-            applied_warmth_style = "none"
-            diagnostic("[Engine] 暖调已禁用（warmth_enabled=false）")
-
-        # ── Step 6: AI 偏色检测 + 修正（仅 -w none 以外时） ──
-        img_out = img.copy()
+        # ── Step 5: 在未叠加风格的图像上纠偏，避免检测器抵消用户选定的色调 ──
         adjustments = []
-
-        if self.config.warmth_style == "none":
-            # none 模式跳过偏色修正：暖调不叠，校色引擎已足够中性
-            diagnostic("[Engine] warm_style=none，跳过偏色检测")
-            final_cast = CastResult("ok", 0, 0, 1.0)
+        if self.config.warmth_style == "none" or self.config.max_iterations == 0:
+            reason = "warmth_style=none" if self.config.warmth_style == "none" else "max_iterations=0"
+            diagnostic(f"[Engine] {reason}，跳过偏色检测")
+            final_cast = None
             iters = 0
         else:
             detector = self._get_detector()
@@ -223,11 +218,11 @@ class Engine:
 
             try:
                 if is_heuristic:
-                    img_out, final_cast, iters = self._heuristic_feedback(
-                        detector, img_out, max_val, adjustments)
+                    img, final_cast, iters = self._heuristic_feedback(
+                        detector, img, max_val, adjustments)
                 else:
-                    img_out, final_cast = self._vlm_single_shot(
-                        detector, img_out, max_val, adjustments)
+                    img, final_cast = self._vlm_single_shot(
+                        detector, img, max_val, adjustments)
                     iters = 1
             except RuntimeError as e:
                 raise RuntimeError(
@@ -235,19 +230,21 @@ class Engine:
                     f"请检查 API Key、网络连接或模型名称是否正确"
                 ) from e
 
+        applied_warmth_style = self.config.effective_warmth_style
         event("feedback", iterations=iters, adjustments_rgb=adjustments, warmth=applied_warmth_style,
               shared=mode == "both" and iters > 0)
-        # 输出到原始位深
-        if bit_depth == 16:
-            output = np.clip(img_out, 0, 65535).astype(np.uint16)
-        else:
-            output = np.clip(img_out, 0, 255).astype(np.uint8)
+
+        # ── Step 6: 最后叠加风格，再量化到原始位深 ──
+        img = self._apply_style(img, max_val)
+        event("warmth", style=applied_warmth_style, strength=self.config.warmth_strength)
+        diagnostic(f"[Engine] 实际叠加风格: {applied_warmth_style}")
+        output = img.astype(np.uint16 if bit_depth == 16 else np.uint8)
+        del img
 
         point_luts = ()
         if point_previews and 1 < len(mask_info.point_scales) <= MAX_POINT_PREVIEWS:
             point_luts = self._point_luts(mask_info.point_scales, bounds, adjustments, bit_depth)
 
-        del img, img_out
         result = CorrectionResult(
             image=output,
             mask_info=mask_info,
@@ -286,7 +283,7 @@ class Engine:
         yield "weighted", alternate
 
     def _point_luts(self, scales, bounds, adjustments, bit_depth):
-        """固定综合结果的色阶、暖调及反馈，仅替换采样点的通道补偿。
+        """固定综合结果的色阶、偏色反馈和暖调，仅替换采样点的通道补偿。
 
         后续操作均逐通道进行，处理一条灰阶即可覆盖所有输入值。
         """
@@ -302,19 +299,22 @@ class Engine:
         return tuple(curves.astype(np.uint8))
 
     def _apply_postprocessing(self, pixels, bounds, adjustments, max_val):
-        """把等权结果的色阶、暖调和反馈应用到另一组通道补偿。"""
+        """单点预览和加权对照版按原顺序重放色阶、各轮反馈和暖调。"""
         curves = apply_levels(pixels, bounds, max_val)
-        if self.config.warmth_enabled:
-            curves = apply_warmth(curves, self.config.warmth_style,
-                                  self.config.warmth_strength, max_val)
         for rgb in adjustments:
             curves = manual_compensation(curves, *rgb, max_val=max_val)
-        return curves
+        return self._apply_style(curves, max_val)
+
+    def _apply_style(self, pixels, max_val):
+        style = self.config.effective_warmth_style
+        if style == "none":
+            return pixels
+        return apply_warmth(pixels, style, self.config.warmth_strength, max_val)
 
     def _heuristic_feedback(self, detector: CastDetector,
                             img_out: np.ndarray, max_val: float, adjustments: list):
         """启发式检测器的迭代反馈"""
-        final_cast = CastResult("ok", 0, 0, 1.0)
+        final_cast = None
         accum_r, accum_g, accum_b = 1.0, 1.0, 1.0
         prev_cast = ""
         iters = 0
@@ -327,7 +327,7 @@ class Engine:
             event("cast", iteration=iters, detection=asdict(cast))
 
             final_cast = cast
-            if cast.cast_type == "ok" or cast.severity < self.config.cast_threshold:
+            if not cast.needs_correction(self.config.cast_threshold):
                 diagnostic(f"[Engine] 偏色检测 OK (迭代 {i+1})")
                 break
 
@@ -365,51 +365,30 @@ class Engine:
         cast = detector.detect(detect_input)
         event("cast", iteration=1, detection=asdict(cast))
 
-        if cast.cast_type == "ok" or cast.severity < self.config.cast_threshold:
+        if not cast.needs_correction(self.config.cast_threshold):
             diagnostic(f"[Engine] VLM 偏色检测 OK (severity={cast.severity:.3f})")
             if cast.detail:
                 diagnostic(f"[Engine] VLM detail: {cast.detail}")
             return img_out, cast
 
+        img_out, *rgb = self._adjust_img(img_out, cast, max_val=max_val)
+        adjustments.append(rgb)
         diagnostic(f"[Engine] VLM 检测到 {cast.cast_type} (severity={cast.severity:.3f})，"
-              f"一次性修正 {cast.severity*0.15:.1%}")
+                   f"单次修正 R={rgb[0]:.4f} G={rgb[1]:.4f} B={rgb[2]:.4f}")
         if cast.detail:
             diagnostic(f"[Engine] VLM detail: {cast.detail}")
 
-        img_out, *rgb = self._adjust_img(img_out, cast, damping=1.0,
-                                         scale=0.15, max_val=max_val)
-        adjustments.append(rgb)
-
-        return img_out, CastResult(
-            cast_type=cast.cast_type,
-            severity=0,
-            confidence=1,
-            neutral_score=0.85,
-            detail=f"VLM 单次修正: {cast.cast_type}({cast.severity:.2f})"
-        )
+        # 单次修正没有复测，保留实测值，不给输出图虚构中性分数。
+        detail = "VLM 单次修正，未复测"
+        if cast.detail:
+            detail += f" · {cast.detail}"
+        return img_out, replace(cast, detail=detail)
 
     def _adjust_img(self, img: np.ndarray,
                     cast: CastResult,
                     damping: float = 1.0,
-                    scale: float = 0.04,
                     max_val: float = 255.0) -> tuple:
-        """根据偏色检测结果微调通道比例"""
-        result = img.copy().astype(np.float32)
-        magnitude = 1.0 + cast.severity * scale * damping
-
-        adjustments = {
-            "blue":     (1.004, 1.004, 1/magnitude),
-            "cyan":     (1.004, 1.000, 1/magnitude),
-            "green":    (1.004, 1/magnitude, 1.004),
-            "yellow":   (0.998, 1.000, magnitude),
-            "magenta":  (1.000, magnitude, 1.000),
-            "warm":     (0.998, 1.000, magnitude),
-            "cool":     (1.004, 1.000, 1/magnitude),
-        }
-
-        adj_r, adj_g, adj_b = adjustments.get(cast.cast_type, (1, 1, 1))
-        result[:,:,0] *= adj_r
-        result[:,:,1] *= adj_g
-        result[:,:,2] *= adj_b
-
-        return np.clip(result, 0, max_val), adj_r, adj_g, adj_b
+        """沿偏色的反方向微调，各通道单次增益变化不超过 3%。"""
+        step = MAX_FEEDBACK_ADJUSTMENT * min(1.0, max(0.0, cast.severity * damping))
+        rgb = tuple(1.0 - step * offset for offset in CAST_AXES[cast.cast_type])
+        return manual_compensation(img, *rgb, max_val=max_val), *rgb

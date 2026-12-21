@@ -283,11 +283,12 @@ def _report(result, config) -> str:
     if result.cast_source == "shared_equal":
         lines.append("加权版沿用等权版的偏色反馈，未独立检测。")
     elif config.warmth_style == "none":
-        lines.append("风格为 none，已跳过最终偏色检测。")
+        lines.append("风格为「无色偏」，已跳过偏色检测。")
     elif result.iterations == 0 or cast is None:
-        lines.append("迭代次数为 0，已跳过最终偏色检测。")
+        lines.append("迭代次数为 0，已跳过偏色检测。")
     else:
-        lines.append(f"偏色检测 {result.iterations} 次 · {cast.cast_type} · 程度 {cast.severity:.3f}")
+        note = "末次检测值，先纠偏再叠加暖调" if result.warm_style != "none" else "末次检测值"
+        lines.append(f"偏色检测 {result.iterations} 次 · {cast.cast_type} · 程度 {cast.severity:.3f}（{note}）")
         if cast.detail:
             lines.append(str(cast.detail))
     if result.detector_warning:

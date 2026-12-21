@@ -123,6 +123,15 @@ def build_correction_config(
     def use(value, configured):
         return configured if value is None else value
 
+    # CLI 和网页显式选择风格时只对本次生效。单独关闭叠加仍保留纠偏。
+    warmth_style = use(options.warmth_style, correction.warmth_style)
+    warmth_enabled = use(options.warmth_enabled, correction.warmth_enabled)
+    if options.warmth_style is not None:
+        warmth_enabled = warmth_style != "none" and use(options.warmth_enabled, True)
+    elif options.warmth_enabled is True and warmth_style == "none":
+        # 配置中的 none 没有可开启的风格，显式开启时使用默认自然暖调。
+        warmth_style = CorrectionConfig.warmth_style
+
     mode = use(options.detector_mode, detector.mode)
     timeout = use(options.timeout, detector.timeout)
     required = mode == "vlm_api"
@@ -153,8 +162,8 @@ def build_correction_config(
     return CorrectionConfig(
         debug=debug,
         film_type=use(options.film_type, correction.film_type),
-        warmth_style=use(options.warmth_style, correction.warmth_style),
-        warmth_enabled=use(options.warmth_enabled, correction.warmth_enabled),
+        warmth_style=warmth_style,
+        warmth_enabled=warmth_enabled,
         warmth_strength=use(options.warmth_strength, correction.warmth_strength),
         levels_percentile=use(options.levels_percentile, correction.levels_percentile),
         detector_mode=mode,

@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
 from .model_provider import canonical_provider
+from .warmth import validate_warmth
 
 
 # ─── 默认配置文件路径 ─────────────────────────────────────
@@ -47,6 +48,9 @@ class CorrectionConfig:
     warmth_strength: float = 1.0  # 0.0 ~ 2.0
     warmth_enabled: bool = False  # 默认关闭暖调叠加
     levels_percentile: float = 0.2
+
+    def __post_init__(self):
+        validate_warmth(self.warmth_style, self.warmth_strength, self.warmth_enabled)
 
 
 @dataclass
@@ -280,7 +284,7 @@ DEFAULT_CONFIG_CONTENT = """// ~/.negative-corrector/config.json5
     // API 超时（秒）
     timeout: 30,
 
-    // AI 反馈最大迭代次数
+    // 偏色检测最多 10 次。0 跳过纠偏，仍可叠加风格
     max_iterations: 10,
 
     // 偏色容忍度（低于此值视为 OK）
@@ -296,7 +300,7 @@ DEFAULT_CONFIG_CONTENT = """// ~/.negative-corrector/config.json5
     // none 会同时跳过最终偏色检测
     warmth_style: "natural",
 
-    // 是否叠加暖调，默认关闭
+    // 是否在纠偏后叠加风格。默认关闭，CLI 或网页显式选择风格可临时开启
     warmth_enabled: false,
 
     // 暖调强度: 0.0 ~ 2.0
@@ -529,15 +533,9 @@ class ConfigManager:
             ),
             correction=CorrectionConfig(
                 film_type=str(correction_data.get("film_type", "negative")),
-                warmth_style=str(
-                    correction_data.get("warmth_style", "natural")
-                ),
-                warmth_strength=float(
-                    correction_data.get("warmth_strength", 1.0)
-                ),
-                warmth_enabled=bool(
-                    correction_data.get("warmth_enabled", False)
-                ),
+                warmth_style=correction_data.get("warmth_style", CorrectionConfig.warmth_style),
+                warmth_strength=correction_data.get("warmth_strength", CorrectionConfig.warmth_strength),
+                warmth_enabled=correction_data.get("warmth_enabled", CorrectionConfig.warmth_enabled),
                 levels_percentile=float(
                     correction_data.get("levels_percentile", 0.2)
                 ),

@@ -122,13 +122,14 @@ def _config_summary() -> str:
     try:
         cfg, warning = build_correction_config(ConfigManager(), PipelineOptions())
         film = "负片" if cfg.film_type == "negative" else "正片"
-        warmth = f"{cfg.warmth_style} × {cfg.warmth_strength:g}" if cfg.warmth_enabled else "关闭"
+        style = cfg.effective_warmth_style
+        warmth = f"{style} × {cfg.warmth_strength:g}" if style != "none" else "未叠加"
         destination = "本地算法"
         if cfg.vlm_api_key or cfg.vlm_allow_keyless:
             destination = f"{urlsplit(cfg.vlm_api_base).netloc} · {cfg.vlm_model}"
         summary = (f"{film}　/　色阶 {cfg.levels_percentile:g}%　/　暖调 {warmth}　/　"
-                   f"检测 {cfg.detector_mode}　/　{destination}")
-        detail = (f"风格 {cfg.warmth_style}　·　最多迭代 {cfg.max_iterations} 次　·　"
+                   f"检测后端 {cfg.detector_mode}　/　{destination}")
+        detail = (f"预设 {cfg.warmth_style} × {cfg.warmth_strength:g}　·　最多迭代 {cfg.max_iterations} 次　·　"
                   f"偏色容忍度 {cfg.cast_threshold:g}　·　思考强度 {cfg.vlm_reasoning_effort}　·　"
                   f"模型请求超时 {cfg.vlm_timeout} 秒")
         if cfg.debug.enabled:
@@ -163,26 +164,27 @@ def _controls(gr):
             value=INHERIT, filterable=False, min_width=130, **kwargs,
         )
 
-    def number(name):
+    def number(name, **kwargs):
         label, _, low, high = NUMBERS[name]
         bounds = f"{low}–{high}" if high is not None else f"≥ {low}"
         controls[name] = gr.Textbox(label=label, placeholder=f"跟随配置 · {bounds}",
-                                    min_width=130, max_lines=1)
+                                    min_width=130, max_lines=1, **kwargs)
 
     with gr.Accordion("胶片与色阶", open=False):
         with gr.Row():
             choice("film_type", "胶片类型", [("负片", "negative"), ("正片", "positive")])
             number("levels_percentile")
         with gr.Row():
-            choice("warmth_enabled", "叠加暖调", [("开启", "on"), ("关闭", "off")])
-            number("warmth_strength")
+            choice("warmth_enabled", "叠加暖调", [("开启", "on"), ("关闭", "off")],
+                   info="只选「开启」时，若配置为「无色偏」，则使用自然暖调。")
+            number("warmth_strength", info="0 不叠加暖调，1 为标准强度。")
         choice("warmth_style", "暖调风格", [(p["label"], p["id"]) for p in get_warmth_presets()],
-               info="选「无色偏」会跳过最终偏色检测。关闭暖调只影响风格叠加。")
+               info="选「无色偏」会跳过纠偏和暖调。选其他风格会为本次开启暖调，手动关闭只取消风格叠加。")
 
     with gr.Accordion("偏色检测", open=False):
         choice("detector_mode", "检测后端", [
             ("自动选择", "auto"), ("启发式算法", "heuristic"), ("视觉模型 API", "vlm_api"),
-        ], info="此项控制最终检测。已配置密钥时，色罩分析仍会使用模型。")
+        ], info="先纠偏，再叠加暖调。迭代次数设为 0 可跳过纠偏。已配置密钥时，色罩分析仍会使用模型。")
         with gr.Row():
             number("max_iterations")
             number("cast_threshold")

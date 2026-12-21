@@ -7,7 +7,8 @@ AI 偏色检测器 — Color Cast Detector
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Optional, Literal
+from math import hypot
+from typing import Literal, Optional
 import io
 import json
 import base64
@@ -22,6 +23,17 @@ from .model_provider import PROVIDERS, api_endpoint, provider_for_base
 
 CastType = Literal["blue", "green", "magenta", "yellow", "cyan",
                    "warm", "cool", "ok"]
+
+# 检测和纠偏共用的 RGB 偏色方向。三分量之和为 0，最大绝对值为 1。
+CAST_AXES: dict[CastType, tuple[float, float, float]] = {
+    "blue":    (-0.5, -0.5, 1),
+    "yellow":  (0.5, 0.5, -1),
+    "green":   (-0.5, 1, -0.5),
+    "magenta": (0.5, -1, 0.5),
+    "cyan":    (-1, 0.5, 0.5),
+    "warm":    (1, 0, -1),
+    "cool":    (-1, 0, 1),
+}
 
 REASONING_EFFORT_CHOICES = (
     "auto", "off", "minimal", "low", "medium", "high",
@@ -42,7 +54,10 @@ class CastResult:
 
     @property
     def is_ok(self) -> bool:
-        return self.cast_type == "ok" or self.severity < 0.15
+        return not self.needs_correction(0.15)
+
+    def needs_correction(self, threshold: float) -> bool:
+        return self.cast_type in CAST_AXES and self.severity > 0 and self.severity >= threshold
 
 
 # ─── 抽象基类 ──────────────────────────────────────────────
@@ -131,29 +146,15 @@ class HeuristicCastDetector(CastDetector):
         return brightness_mask & sat_mask
 
     def _classify_cast(self, dr: float, dg: float, db: float) -> CastType:
-        """将 RGB 偏差映射到偏色方向"""
-        casts = {
-            "blue":    (dr < 0,  dg < 0,  db > 0),
-            "cyan":    (dr < 0,  dg > 0,  db > 0),
-            "green":   (dr < 0,  dg > 0,  db < 0),
-            "yellow":  (dr > 0,  dg > 0,  db < 0),
-            "magenta": (dr > 0,  dg < 0,  db > 0),
-            "warm":    (dr > 0,  dg > 0,  db <= 0),
-            "cool":    (dr < 0,  dg < 0,  db >= 0),
-        }
-        best = "ok"
-        best_score = 0
-        for name, (r_c, g_c, b_c) in casts.items():
-            score = 0
-            if r_c == (dr > 0): score += abs(dr)
-            if g_c == (dg > 0): score += abs(dg)
-            if b_c == (db > 0): score += abs(db)
-            if score > best_score:
-                best_score = score
-                best = name
-        if best_score < 0.02:
+        """在去除亮度的 RGB 平面上，选择投影最大的偏色方向。"""
+        if abs(dr) + abs(dg) + abs(db) < 0.02:
             return "ok"
-        return best  # type: ignore
+
+        def projection(name: CastType) -> float:
+            r, g, b = CAST_AXES[name]
+            return (dr * r + dg * g + db * b) / hypot(r, g, b)
+
+        return max(CAST_AXES, key=projection)
 
 
 # ══════════════════════════════════════════════════════════
@@ -213,8 +214,15 @@ Check: Are whites/greys neutral? Sky natural? Brick/warm tones red-brown?"""
     def _parse_response(self, response: str) -> CastResult:
         try:
             data = json.loads(response)
+            if not isinstance(data, dict):
+                raise ValueError("偏色检测结果必须是对象")
             cast_type = data.get("cast", "ok")
-            severity = float(data.get("severity", 0))
+            if cast_type != "ok" and cast_type not in CAST_AXES:
+                raise ValueError("未知偏色方向")
+            raw_severity = data.get("severity", 0)
+            severity = float(raw_severity)
+            if isinstance(raw_severity, bool) or not 0 <= severity <= 1:
+                raise ValueError("偏色程度必须是 0 到 1 之间的有限数")
             neutral_score = float(data.get("neutral_score", 0.7))
             detail = data.get("detail", "")
             diagnostic(f"[VLM] cast={cast_type}, severity={severity:.3f}, "
@@ -226,7 +234,7 @@ Check: Are whites/greys neutral? Sky natural? Brick/warm tones red-brown?"""
                 neutral_score=neutral_score,
                 detail=detail,
             )
-        except (json.JSONDecodeError, KeyError, ValueError):
+        except (ValueError, TypeError, OverflowError):
             diagnostic(f"[VLM] 响应解析失败: {response[:200]}")
             return CastResult("ok", 0, 0, 0.5,
                               detail="模型响应解析失败")

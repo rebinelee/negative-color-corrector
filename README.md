@@ -21,8 +21,8 @@
   → 由参考 RGB 算补偿比例 scale_R/G/B           # 把参考点三通道归一到同一亮度
   → 通道补偿 × scale
   → 智能色阶 (直方图百分位拉伸)
-  → 暖调控制 (R↑+G↑ 黄色方向；绝不 R↑+B↑ 品红)
-  → AI 偏色检测 + 修正 (反馈闭环)
+  → 偏色检测与修正（启发式迭代或视觉模型单次修正）
+  → 叠加所选风格（暖调沿 R↑+G↑ 的黄色方向）
   → 输出到原始位深
 ```
 
@@ -45,8 +45,8 @@
     ├─ 色罩分析模块 (Mask Analyzer)
     ├─ 通道补偿模块 (Channel Compensator)
     ├─ 智能色阶模块 (Auto Levels)
-    ├─ 暖调控制模块 (Warmth Controller)
-    └─ AI偏色检测器 (Color Cast Detector) ← 反馈闭环
+    ├─ 偏色检测器 (Color Cast Detector) ← 反馈闭环
+    └─ 暖调控制模块 (Warmth Controller)
     │
     ▼
 输出模块 (Exporter)
@@ -155,68 +155,26 @@ result_B = clamp(input_B × scale_B, 0, 255)
 
 ---
 
-### 5️⃣ 暖调控制模块 — Warmth Controller
+### 5️⃣ 偏色检测与修正 — Color Cast Detector
 
-色罩补偿后的画面通常会偏冷微蓝，需要加暖。
+检测器使用色阶拉伸后的图像。先完成纠偏，再叠加所选风格，避免检测器把用户想保留的暖色当作偏色抵消。
 
-**关键规则：**
-- ✅ 黄方向 = **R↑ + G↑**（红和绿一起加 → 黄色调，自然）
-- ❌ 品红方向 = R↑ + B↑（红和蓝一起加 → 容易偏紫）
-
-```python
-// 默认暖调（偏自然）
-warm_factor = 1.0 (用户可调 0.8~1.5)
-
-result_R = clamp(input_R × (1.0 + 0.04 × warm_factor), 0, 255)
-result_G = clamp(input_G × (1.0 + 0.02 × warm_factor), 0, 255)
-result_B = clamp(input_B × (1.0 - 0.06 × warm_factor), 0, 255)
-```
-
-**可选风格预设：**
-| 风格 | R | G | B |
-|------|---|---|---|---|
-| 自然 | +4% | +2% | -6% |
-| Kodak Gold | +6% | +3% | -8% |
-| Fuji Superia | +3% | +1% | -5% |
-| 冷调（不推荐）| 0% | 0% | -2% |
+- 启发式检测根据中性灰区域的 RGB 偏差判断方向。每轮按偏色程度反向调整通道增益，最多检测 10 次。低于容忍度、没有偏色或纠偏方向翻转时停止。
+- 视觉模型只检测一次，达到阈值时修正一次，不再请求模型复测。报告和日志中的 `final_cast` 保留叠加风格前的末次检测值。
+- 两种方式每次调整各通道的幅度均不超过 3%。例如黄偏程度为 1 时，第一轮将红、绿各降低 1.5%，蓝提高 3%。
 
 ---
 
-### 6️⃣ AI 偏色检测器 — Color Cast Detector（反馈闭环）
+### 6️⃣ 暖调控制 — Warmth Controller
 
-**6.1 目的**
-解决纯算法调色难以一次到位的问题——自动判断校色结果是否有偏色，然后回馈给补偿模块微调。
+暖调沿黄色方向同时提高红、绿通道并降低蓝通道。冷调则提高蓝通道。以自然暖调为例，强度 `strength` 在 0 到 2 之间，标准值为 1。
 
-**6.2 工作流程**
-
-```
-校色引擎初跑 → AI检测偏色 → 判断是否OK？
-  ├─ OK → 输出结果
-  └─ 偏色 → 识别偏色方向（偏蓝/偏绿/偏品红/偏青）和程度
-            → 微调通道补偿比例
-            → 重跑校色引擎
-            → 再次检测
+```python
+gains = 1 + np.array([0.04, 0.02, -0.06], dtype=np.float32) * strength
+result = np.clip(image * gains, 0, max_val)
 ```
 
-**6.3 偏色检测指标**
-
-AI 模型判断以下维度：
-- 色温（过暖 / 过冷 / 适中）
-- 色偏方向（绿 / 品红 / 蓝 / 黄）
-- 中性灰置信度（画面中灰墙/路面是否真实中性）
-- 整体自然度评分（0~1）
-
-**6.4 微调策略**
-
-| 检测结果 | 调整方向 |
-|-----------|---------|
-| 偏蓝 | R↑ +1%, B↓ -1% |
-| 偏绿 | R↑ +1%, G↓ -1% |
-| 偏品红 | G↑ +2%, R↓ -1% |
-| 偏黄 | B↑ +2%, R↓ -1% |
-| OK | 结束，输出 |
-
-每次调整幅度不超过 3%，避免过冲。
+处理过程保留浮点精度，最后量化到原图位深。8 位和 16 位的 `max_val` 分别为 255 和 65535。各风格系数见[暖调风格选项](#暖调风格选项)。
 
 ---
 
@@ -256,10 +214,10 @@ AI 模型判断以下维度：
 │      │                          │
 │  4. 智能色阶                     │
 │      │                          │
-│  5. 暖调控制                     │
+│  5. 偏色检测与修正               │
 │      │                          │
-│  6. AI偏色检测 ──→ 有偏色 ──→ 3 │
-│      │  (OK)                     │
+│  6. 暖调控制                     │
+│      │                          │
 │      ▼                          │
 │  7. 最终修饰                     │
 └──────┬───────────────────────────┘
@@ -382,8 +340,8 @@ python main.py ./scans/ -r -w none
 # 指定导出文件名（仍保存到原目录的 _corrected/，适合对比测试）
 python main.py scan.tiff -w none --filename comparison_high.tiff
 
-# 使用 VLM 模型做偏色分析（需 OpenRouter API Key）
-python main.py scan.tiff -w none -d vlm_api --model "openai/gpt-4o-mini"
+# 用 VLM 定位中性灰并检测偏色，关闭风格叠加（需 OpenRouter API Key）
+python main.py scan.tiff -w natural --disable-warmth -d vlm_api --model "openai/gpt-4o-mini"
 
 # 设置模型思考强度（auto/off/minimal/low/medium/high）
 # auto 使用模型默认值；off 显式关闭思考
@@ -391,7 +349,7 @@ python main.py scan.tiff -w none -d vlm_api --model "openai/gpt-4o-mini"
 python main.py scan.tiff -d vlm_api --model "openai/gpt-5" --reasoning-effort high
 python main.py scan.tiff -d vlm_api --model "openai/gpt-5" --reasoning-effort off
 
-# 指定 Provider 做偏色分析（Key/API地址/默认模型自动从该 Provider 读取）
+# 指定 Provider 定位中性灰，跳过最终偏色检测
 python main.py scan.tiff -w none -d vlm_api --provider openrouter
 python main.py scan.tiff -w none -d vlm_api --provider gemini
 python main.py scan.tiff -w none -d vlm_api --provider openai
@@ -402,13 +360,13 @@ python main.py scan.tiff -w none -d vlm_api --provider deepseek
 # -w none 只用模型定位中性灰，跳过最终偏色检测
 python main.py scan.tiff -w none -d vlm_api --provider local --api-base http://127.0.0.1:1234/v1 --model my-vision-model
 
-# 使用默认的 Ollama 地址 http://localhost:11434/v1，同时定位中性灰和检测最终偏色
+# 使用默认的 Ollama 地址 http://localhost:11434/v1，定位中性灰、检测偏色后叠加自然暖调
 python main.py scan.tiff -w natural -d vlm_api --provider local --model llava
 
 # 自定义 OpenAI 兼容接口（配合 config.json5 的 custom_api_base）
 python main.py scan.tiff -w none -d vlm_api --provider custom --model my-model
 
-# 使用 Gemini 偏色分析（需 Gemini API Key）
+# 使用 Gemini 定位中性灰（需 Gemini API Key）
 python main.py scan.tiff -w none -d vlm_api --api-key YOUR_KEY --model gemini-2.0-flash --api-base https://generativelanguage.googleapis.com/v1beta/openai
 
 # Web UI
@@ -503,7 +461,7 @@ python main.py IMG308.tif -w none --debug --reference-weighting both
 
 - `equal` 和 `weighted` 分别生成 `IMG308_debug_equal.log` 和 `IMG308_debug_weighted.log`。`both` 共用 `IMG308_debug_both.log`，其中两条 `result` 记录分别标明模式、点位权重、参考 RGB 与通道补偿。
 - `result.cast_source` 标明偏色检测来源。`self` 表示本版独立检测，`shared_equal` 表示加权版沿用了等权版的偏色反馈，`skipped` 表示跳过检测。后两种情况下，日志中 `iterations` 为 0，`final_cast` 为 `null`。
-- 日志从读图前开始，记录时间、累计耗时、生效配置、输入尺寸与位深、缓存、模型提示词与回答、重试与回退、采样窗口误差、色阶、暖调、偏色反馈和导出结果。读图或导出失败时可查看 `failure` 记录中的错误和调用栈。
+- 日志从读图前开始，记录时间、累计耗时、生效配置、输入尺寸与位深、缓存、模型提示词与回答、重试与回退、采样窗口误差、色阶、偏色反馈、暖调和导出结果。读图或导出失败时可查看 `failure` 记录中的错误和调用栈。
 - 日志不保存 API 密钥、请求头、图片本体或模型的独立推理字段。程序在解析和记录回答前会移除正文中的 `<think>`、`<thinking>` 和 `<reasoning>` 推理块。未标记的推理文本、文件名、模型对场景的描述和异常中的本机路径可能包含私人信息，分享前请检查。
 
 ### Web UI 与配置
@@ -523,13 +481,13 @@ VLM 选中的中性灰参考点会标在原图预览上。8 位和 16 位无符�
 
 浮点 TIFF 或有效点超过 3 个的图片保留坐标标记和综合预览，不提供单点切换。全部有效点均参与综合校色。
 
-单点预览只替换通道补偿，沿用综合结果的色阶、暖调和偏色修正，无需再次请求模型。切换图片时恢复综合预览。下载、ZIP 和校色报告始终使用综合结果，导出图不含标记。[查看室内和户外的多点预览对比](#中性灰多点预览)。
+单点预览只替换通道补偿，依次沿用综合结果的色阶、偏色修正和暖调，无需再次请求模型。切换图片时恢复综合预览。下载、ZIP 和校色报告始终使用综合结果，导出图不含标记。[查看室内和户外的多点预览对比](#中性灰多点预览)。
 
 Web UI 和 CLI 每批都重新读取 `~/.negative-corrector/config.json5`，也可以用环境变量 `NCC_CONFIG_PATH` 指向其他配置文件。首次使用会生成默认文件。两端共用同一套配置解析、服务路由和校色引擎。
 
 - 下拉框选择「跟随配置」、数字或文本留空时沿用配置。显式选择 `auto`、关闭暖调、输入 `0` 等都会覆盖对应字段。「恢复配置文件设置」清除页面覆盖项。页面操作不会改写已有配置。
 - 胶片、暖调开关、风格、强度和色阶裁剪来自 `correction`。检测方式、迭代次数、偏色容忍度、服务商、模型、思考强度、地址和超时来自 `detector`。超时对色罩分析和最终偏色检测均生效。
-- 选择「无色偏」会跳过最终偏色检测。关闭「叠加暖调」只关闭风格叠加。即使最终检测选择启发式算法，已配置可用密钥时仍会发送预览图进行色罩分析。选择「视觉模型 API」和「本地 (OpenAI 兼容)」可免密运行。
+- 在「胶片与色阶」中直接选择风格即可临时叠加。手动关闭「叠加暖调」优先。选择「无色偏」会同时跳过风格叠加和最终偏色检测。即使跳过检测或选择启发式算法，已配置可用密钥时仍会发送预览图进行色罩分析。选择「视觉模型 API」和「本地 (OpenAI 兼容)」可免密运行。
 - 自动选择服务商时先按 API 地址匹配，再按模型名推断。只读取目标服务的密钥。切换服务时如需忽略 `detector.api_base`，勾选「地址留空时改用所选服务的默认地址」。自定义服务默认使用 `providers.custom_api_base`。
 - 保存的自定义密钥仅用于同协议、主机和端口的地址。切换到其他来源时，请输入该服务对应的临时密钥。页面不显示已保存密钥，临时密钥在本批次结束或修改服务、地址、模型时清空。
 - 单张可修改导出文件名，留空沿用原名。16 位结果支持 TIFF 或 PNG。勾选「批量处理时同时生成 ZIP」可一次下载全部成功结果。浏览器通过下载保存文件，CLI 仍默认写入输入目录下的 `_corrected/`。
@@ -585,12 +543,24 @@ $env:NCC_DISABLE_CACHE = "1"
 
 ### 暖调风格选项
 
-> 默认关闭暖调叠加。可在配置中设置 `correction.warmth_enabled = true`，也可以在网页上临时开启。
+默认关闭风格叠加。命令行和网页的临时选择不会写回配置。
+
+| 目的 | 命令行示例 | 网页操作 |
+|------|------------|----------|
+| 按配置文件处理 | 省略暖调参数 | 保持「跟随配置」 |
+| 纠偏后叠加自然暖调 | `-w natural -s 1` | 选「自然暖调」，强度填 1 |
+| 纠偏后不叠加风格 | `-w natural --disable-warmth` | 选「自然暖调」，关闭「叠加暖调」 |
+| 只叠加风格，跳过纠偏 | `-w natural --max-iter 0` | 选「自然暖调」，迭代次数填 0 |
+| 跳过纠偏和风格 | `-w none` | 选「无色偏」 |
+
+单独使用 `--enable-warmth` 或选择「开启」会启用配置中的风格。若配置风格为 `none`，本次改用 `natural`。显式选择 `none` 始终跳过偏色检测和风格。强度为 0 只关闭风格。以上操作均保留原有的色罩分析和中性灰选点流程。
+
+若要固定启用，请在 `correction` 中将 `warmth_enabled` 设为布尔值 `true`，`warmth_style` 设为下表中的非 `none` 风格，`warmth_strength` 设为 0 到 2 之间的数值。下表给出强度为 1 时的增益。
 
 | 参数 | 效果 | R调整 | G调整 | B调整 |
 |------|------|-------|-------|-------|
-| `-w none` | 无色偏，最自然 | 0% | 0% | 0% |
+| `-w none` | 跳过偏色检测与风格 | 0% | 0% | 0% |
 | `-w natural` | 自然暖调（默认）| +4% | +2% | -6% |
 | `-w kodak_gold` | Kodak Gold 风格 | +6% | +3% | -8% |
 | `-w fuji_superia` | Fuji Superia 风格 | +3% | +1% | -5% |
-| `-w cool` | 冷调 | 0% | 0% | -2% |
+| `-w cool` | 冷调 | 0% | 0% | +2% |
