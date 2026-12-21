@@ -32,7 +32,7 @@ class GradioStartupTests(unittest.TestCase):
             "NCC_CONFIG_PATH": str(Path(folder) / "config.json5"),
         }):
             Path(folder, "config.json5").write_text(
-                '{detector:{mode:"heuristic",provider:"ollama"},debug:{enabled:true,reference_weighting:"both"}}')
+                '{detector:{mode:"heuristic",provider:"local"},debug:{enabled:true,reference_weighting:"both"}}')
             payload = []
             for name in ("a.png", "b.png"):
                 path = Path(folder, name)
@@ -89,7 +89,7 @@ class GradioStartupTests(unittest.TestCase):
             "NCC_CONFIG_PATH": str(Path(folder) / "config.json5"),
         }):
             Path(folder, "config.json5").write_text(
-                '{detector:{mode:"heuristic",provider:"ollama"},correction:{warmth_style:"none"}}')
+                '{detector:{mode:"heuristic",provider:"local"},correction:{warmth_style:"none"}}')
             path = Path(folder) / "scan.tif"
             if find_spec("tifffile"):
                 import tifffile
@@ -139,7 +139,7 @@ class GradioStartupTests(unittest.TestCase):
             paths = [Path(folder) / name for name in ("a.png", "b.png")]
             for path in paths:
                 Image.new("RGB", (64, 48), "gray").save(path)
-            options = PipelineOptions(provider="ollama", detector_mode="heuristic", warmth_style="none")
+            options = PipelineOptions(provider="local", detector_mode="heuristic", warmth_style="none")
             pairs, report = correct_files(paths, options, folder, progress=RecordingProgress())
             self.assertEqual(len(pairs), 2, report)
             self.assertEqual(updates, [
@@ -335,6 +335,10 @@ class GradioStartupTests(unittest.TestCase):
         }):
             demo = build_demo()
             try:
+                provider = next(c for c in demo.blocks.values() if getattr(c, "label", None) == "服务商")
+                choices = [value for _, value in provider.choices]
+                self.assertIn("local", choices)
+                self.assertNotIn("ollama", choices)
                 _, url, _ = demo.launch(server_name="127.0.0.1", share=False,
                                         prevent_thread_lock=True, quiet=True)
                 with build_opener(ProxyHandler({})).open(url, timeout=10) as response:

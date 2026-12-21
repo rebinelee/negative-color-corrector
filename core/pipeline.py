@@ -5,7 +5,7 @@ from typing import Optional
 
 from .config_manager import AppConfig, ConfigManager, DebugConfig
 from .engine import CorrectionConfig
-from .model_provider import PROVIDERS, api_origin, provider_for_base
+from .model_provider import PROVIDERS, api_origin, canonical_provider, provider_for_base
 
 
 @dataclass
@@ -31,12 +31,37 @@ class PipelineOptions:
     refine_points: Optional[bool] = None
 
 
+def _infer_provider(target: Optional[str], model: str) -> str:
+    if target:
+        return target
+    if "/" in model:
+        return "openrouter"
+    if "deepseek" in model.lower():
+        return "deepseek"
+    if "gemini" in model.lower():
+        return "gemini"
+    return "openai"
+
+
+def _saved_route(cfg: AppConfig, configured: str) -> tuple[str, str]:
+    """仅用持久化配置判断模型归属和密钥来源，临时覆盖不能建立信任。"""
+    base = cfg.detector.api_base.strip()
+    try:
+        target = provider_for_base(base) if base else None
+    except ValueError:
+        # 生效地址已单独校验。被覆盖的无效地址不能用于复用密钥。
+        return configured, ""
+    if configured == "auto":
+        configured = _infer_provider(target, cfg.detector.model)
+    return configured, base
+
+
 def resolve_vlm(options: PipelineOptions, cfg: AppConfig, cfg_mgr: ConfigManager,
                 *, require_vlm: bool = False) -> tuple[str, str, str]:
     """先确定目标服务，再读取该服务的密钥。"""
 
-    configured = cfg.detector.provider or "auto"
-    provider_id = options.provider or configured
+    configured = canonical_provider(cfg.detector.provider or "auto")
+    provider_id = canonical_provider(options.provider or configured)
     model = options.model or cfg.detector.model
     base = cfg.detector.api_base if options.api_base is None else options.api_base
     if base and not base.strip():
@@ -44,16 +69,7 @@ def resolve_vlm(options: PipelineOptions, cfg: AppConfig, cfg_mgr: ConfigManager
     base = base.strip()
     target = provider_for_base(base) if base else None
     if provider_id == "auto":
-        if target:
-            provider_id = target
-        elif "/" in model:
-            provider_id = "openrouter"
-        elif "deepseek" in model.lower():
-            provider_id = "deepseek"
-        elif "gemini" in model.lower():
-            provider_id = "gemini"
-        else:
-            provider_id = "openai"
+        provider_id = _infer_provider(target, model)
     elif provider_id not in PROVIDERS:
         raise ValueError(f"未知 Provider: {provider_id}")
 
@@ -63,23 +79,32 @@ def resolve_vlm(options: PipelineOptions, cfg: AppConfig, cfg_mgr: ConfigManager
         if not base:
             raise ValueError("Custom Provider 需要 API 地址（--api-base 或 providers.custom_api_base）")
         target = provider_for_base(base)
-    # Ollama 的本地别名、局域网主机和非默认端口都属于非预置地址。
-    if target and target != provider_id and not (provider_id == "ollama" and target == "custom"):
+    # local 可显式使用局域网地址，custom 也可对本机接口使用已绑定的自定义密钥。
+    if target and target != provider_id and {target, provider_id} != {"local", "custom"}:
         raise ValueError(
             f"API 地址与 Provider {provider_id} 不匹配，请检查 API 地址（--api-base 或 detector.api_base）。"
             "使用第三方代理时请配置 custom Provider 和对应密钥。"
         )
+    saved_provider, saved_base = _saved_route(cfg, configured)
     if options.model is None and provider.default_model and (
         model == PROVIDERS["openrouter"].default_model
-        or (options.provider not in (None, "auto") and provider_id != configured)
+        or (options.provider not in (None, "auto") and provider_id != saved_provider)
     ):
         model = provider.default_model
     key = (options.api_key or "").strip()
+    if not key and provider_id == "local" and cfg.providers.local_api_key:
+        # 本地服务可免密。切换协议、主机或端口时不转发已保存的密钥。
+        local_base = saved_base if saved_provider == "local" else ""
+        if not cfg.detector.api_base and configured in ("auto", "local"):
+            local_base = provider.base_url
+        if local_base and api_origin(local_base) == api_origin(base or provider.base_url):
+            key = cfg_mgr.get_api_key("local").strip()
     if not key and provider.requires_key:
         if provider_id == "custom":
-            # 临时覆盖地址不能成为已保存密钥的信任依据。
-            saved_base = (cfg.providers.custom_api_base or cfg.detector.api_base or "").strip()
-            if not saved_base or api_origin(saved_base) != api_origin(base):
+            custom_base = cfg.providers.custom_api_base.strip()
+            if not custom_base and saved_provider == "custom":
+                custom_base = saved_base
+            if not custom_base or api_origin(custom_base) != api_origin(base):
                 raise ValueError("自定义地址与已保存的密钥来源不匹配，请指定对应的 API Key（--api-key）")
         key = (cfg_mgr.get_api_key(provider_id) or "").strip()
         if require_vlm and not key:

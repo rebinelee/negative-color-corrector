@@ -193,12 +193,12 @@ def _controls(gr):
         controls["model"] = gr.Textbox(label="模型名称", placeholder="跟随配置或所选服务的默认模型")
         controls["api_base"] = gr.Textbox(
             label="API 地址", placeholder="跟随配置",
-            info="填写兼容接口的基础地址，省略 /chat/completions。",
+            info="填写基础地址，例如 http://127.0.0.1:1234/v1。本地服务默认使用 http://localhost:11434/v1。",
         )
         controls["default_base"] = gr.Checkbox(label="地址留空时改用所选服务的默认地址")
         controls["api_key"] = gr.Textbox(
             label="临时 API Key", type="password", placeholder="留空读取该服务的密钥",
-            info="仅本批次使用。修改服务、地址或模型会清空此项。Ollama 可免密。",
+            info="仅本批次使用。修改服务、地址或模型会清空此项。本地服务选择「视觉模型 API」可免密。",
         )
         with gr.Row():
             choice("reasoning_effort", "思考强度", REASONING_EFFORT_CHOICES)

@@ -20,7 +20,7 @@ class CliExitCodeTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.config = self.root / "config.json5"
-        self.config.write_text('{detector: {mode: "heuristic", provider: "ollama"}}', encoding="utf-8")
+        self.config.write_text('{detector: {mode: "heuristic", provider: "local"}}', encoding="utf-8")
         Image.new("RGB", (64, 64), (90, 100, 110)).save(self.root / "good.png")
         (self.root / "bad.png").write_bytes(b"invalid")
         self.output = self.root / "_corrected" / "good.png"
@@ -37,7 +37,7 @@ class CliExitCodeTests(unittest.TestCase):
 
     def test_refinement_cli_override_and_suffix(self):
         self.config.write_text("""{
-            detector: {mode: 'heuristic', provider: 'ollama'},
+            detector: {mode: 'heuristic', provider: 'local'},
             debug: {enabled: true, refine_points: true},
         }""", encoding="utf-8")
         for args, suffix in [([], "_debug_equal_refined"), (["--no-refine-points"], "_debug_equal"),
@@ -80,7 +80,7 @@ class CliExitCodeTests(unittest.TestCase):
 
     def test_debug_switch_preserves_saved_weighting(self):
         self.config.write_text("""{
-            detector: {mode: 'heuristic', provider: 'ollama'},
+            detector: {mode: 'heuristic', provider: 'local'},
             debug: {enabled: false, reference_weighting: 'both'},
         }""", encoding="utf-8")
         saved = self.config.read_bytes()
@@ -113,7 +113,7 @@ class CliExitCodeTests(unittest.TestCase):
 
     def test_debug_naming_from_json_and_explicit_cli_override(self):
         self.config.write_text("""{
-            detector: {mode: 'heuristic', provider: 'ollama'},
+            detector: {mode: 'heuristic', provider: 'local'},
             debug: {enabled: true, reference_weighting: 'weighted'},
         }""", encoding="utf-8")
         for options, expected in [
