@@ -6,7 +6,7 @@
 """
 
 from dataclasses import asdict, dataclass, field, replace
-from typing import Iterator, Literal, Optional
+from typing import Callable, Iterator, Literal, Optional
 import numpy as np
 from .debug_log import diagnostic, event, record_result
 
@@ -112,8 +112,12 @@ class Engine:
 
     def correct_outputs(
         self, image: np.ndarray, *, point_previews: bool = False,
+        preview_before_warmth: Optional[Callable[[np.ndarray, int], None]] = None,
     ) -> Iterator[tuple[str, CorrectionResult]]:
-        """逐个返回导出模式与结果。对照组共享选点、色阶和偏色反馈。"""
+        """逐个返回导出模式与结果。指定回调时，综合缩图和单点 LUT 都留给前端叠加风格。
+
+        回调只读访问纠偏后的 float32 像素及其位深。两版相同时复用同一份缩图。
+        """
         mode = self.config.debug.effective_weighting
         vlm_preview = self.config.debug.effective_vlm_preview
         refine_points = self.config.debug.enabled and self.config.debug.refine_points
@@ -235,6 +239,8 @@ class Engine:
               shared=mode == "both" and iters > 0)
 
         # ── Step 6: 最后叠加风格，再量化到原始位深 ──
+        if preview_before_warmth is not None:
+            preview_before_warmth(img, bit_depth)
         img = self._apply_style(img, max_val)
         event("warmth", style=applied_warmth_style, strength=self.config.warmth_strength)
         diagnostic(f"[Engine] 实际叠加风格: {applied_warmth_style}")
@@ -243,7 +249,8 @@ class Engine:
 
         point_luts = ()
         if point_previews and 1 < len(mask_info.point_scales) <= MAX_POINT_PREVIEWS:
-            point_luts = self._point_luts(mask_info.point_scales, bounds, adjustments, bit_depth)
+            point_luts = self._point_luts(mask_info.point_scales, bounds, adjustments, bit_depth,
+                                          apply_style=preview_before_warmth is None)
 
         result = CorrectionResult(
             image=output,
@@ -270,8 +277,11 @@ class Engine:
             diagnostic(f"[Engine] 加权色罩分析: {variant}")
             compensated = apply_channel_compensation(comparison_input, variant, max_val=max_val)
             del comparison_input
-            weighted = self._apply_postprocessing(compensated, bounds, adjustments, max_val)
+            weighted = self._replay_feedback(compensated, bounds, adjustments, max_val)
             del compensated
+            if preview_before_warmth is not None:
+                preview_before_warmth(weighted, bit_depth)
+            weighted = self._apply_style(weighted, max_val)
             output = weighted.astype(output.dtype)
             del weighted
         # 即使两版像素相同，也不能把等权检测结论当作加权版独立测得的结果。
@@ -282,7 +292,7 @@ class Engine:
         record_result("weighted", alternate)
         yield "weighted", alternate
 
-    def _point_luts(self, scales, bounds, adjustments, bit_depth):
+    def _point_luts(self, scales, bounds, adjustments, bit_depth, *, apply_style=True):
         """固定综合结果的色阶、偏色反馈和暖调，仅替换采样点的通道补偿。
 
         后续操作均逐通道进行，处理一条灰阶即可覆盖所有输入值。
@@ -293,17 +303,19 @@ class Engine:
             ramp = invert(ramp, max_val)
         ramp = np.repeat(ramp[:, None], 3, axis=1)[None, :, :]
         curves = np.concatenate([manual_compensation(ramp, *rgb, max_val=max_val) for rgb in scales])
-        curves = self._apply_postprocessing(curves, bounds, adjustments, max_val)
+        curves = self._replay_feedback(curves, bounds, adjustments, max_val)
+        if apply_style:
+            curves = self._apply_style(curves, max_val)
         if bit_depth == 16:
             curves /= 256
         return tuple(curves.astype(np.uint8))
 
-    def _apply_postprocessing(self, pixels, bounds, adjustments, max_val):
-        """单点预览和加权对照版按原顺序重放色阶、各轮反馈和暖调。"""
+    def _replay_feedback(self, pixels, bounds, adjustments, max_val):
+        """单点预览和加权对照版按原顺序重放色阶和各轮反馈。"""
         curves = apply_levels(pixels, bounds, max_val)
         for rgb in adjustments:
             curves = manual_compensation(curves, *rgb, max_val=max_val)
-        return self._apply_style(curves, max_val)
+        return curves
 
     def _apply_style(self, pixels, max_val):
         style = self.config.effective_warmth_style

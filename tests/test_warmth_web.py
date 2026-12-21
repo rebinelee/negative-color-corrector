@@ -3,13 +3,14 @@
 import os
 import tempfile
 import unittest
+from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
 
-from core import CastResult
+from core import CastResult, MaskResult
 from core.image_io import read_rgb
 from ui.app import INHERIT, _compare, _config_summary, _options
 from ui.processing import correct_files
@@ -70,3 +71,42 @@ class WebWarmthTests(unittest.TestCase):
         self.assertEqual(len(pairs[0].point_luts), 2)
         for point in (0, 1, 2):
             np.testing.assert_array_equal(_compare(pairs, 0, point)[1], pixels)
+
+    def test_live_preview_retains_feedback_but_excludes_style_in_both_versions(self):
+        scales = ((1., 1., 1.), (0.95, 1., 1.05))
+        weighted = MaskResult("vlm_gray", 128, 128, 128, *scales[1], 1)
+        mask = MaskResult("vlm_gray", 128, 128, 128, *scales[0], 1,
+                          point_scales=scales, weighted_variant=weighted)
+        options = _options(dict(warmth_style="natural", debug_enabled="on",
+                                reference_weighting="both", detector_mode="vlm_api"))
+        with patch("core.engine.analyze_mask", return_value=mask), \
+             patch("core.cast_detector.VLModelCastDetector.detect",
+                   return_value=CastResult("yellow", 1, 1, 0.6)) as detect:
+            pairs, report = correct_files([self.source], options, self.root, live_warmth=True)
+        self.assertEqual(len(pairs), 2, report)
+        detect.assert_called_once()
+        for i in (0, 1):
+            base = np.asarray(_compare(pairs, i)[1])
+            point = np.asarray(_compare(pairs, i, i + 1)[1])
+            np.testing.assert_array_equal(point, base)
+            self.assertEqual(base[0, 255, 2], 255)
+            self.assertGreater(base[0, 100, 2], 100)
+            self.assertEqual(read_rgb(pairs[i].target)[0, 255, 2], 239)
+        self.assertNotEqual(_compare(pairs, 0)[1].getpixel((100, 0)),
+                            _compare(pairs, 1)[1].getpixel((100, 0)))
+
+    @unittest.skipUnless(find_spec("tifffile"), "需要 tifffile")
+    def test_live_16_bit_preview_does_not_reapply_style_or_reduce_export_depth(self):
+        import tifffile
+
+        path = self.root / "ramp.tif"
+        tifffile.imwrite(path, self.ramp.astype(np.uint16) * 257, photometric="rgb")
+        options = _options(dict(warmth_style="kodak_gold", warmth_strength="2",
+                                debug_enabled="on", reference_weighting="both"))
+        pairs, report = correct_files([path], options, self.root, live_warmth=True)
+        self.assertEqual(len(pairs), 2, report)
+        for index, pair in enumerate(pairs):
+            np.testing.assert_array_equal(_compare(pairs, index)[1], self.ramp)
+            exported = read_rgb(pair.target)
+            self.assertEqual(exported.dtype, np.uint16)
+            self.assertEqual(exported[0, 255, 2], int(65535 * 0.84))

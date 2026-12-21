@@ -297,7 +297,7 @@ def _report(result, config) -> str:
 
 
 def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progress=None, *,
-                  downloads: BatchDownloads | None = None):
+                  downloads: BatchDownloads | None = None, live_warmth=False):
     """返回每张图的原路径、导出路径、中性灰坐标及批次报告。"""
     if not paths:
         return [], "请先上传图片。"
@@ -351,16 +351,29 @@ def correct_files(paths, options: PipelineOptions, cache_dir, filename="", progr
                 if source.suffix.lower() not in IMAGE_EXTENSIONS:
                     raise ValueError("不支持的图片格式")
                 image, source_dtype = load_image_with_dtype(_ready_path(path))
-                outputs = Engine(config).correct_outputs(image, point_previews=source_dtype in POINT_PREVIEW_DTYPES)
+                # 只保留当前文件的缩图，避免一整批全分辨率浮点图进入会话状态。
+                base = None
+
+                def capture_base(pixels, bit_depth):
+                    nonlocal base
+                    if bit_depth == 16:
+                        pixels = np.divide(pixels, 256, out=np.empty(pixels.shape, np.uint8),
+                                           casting="unsafe")
+                    base = _thumbnail(pixels)
+
+                outputs = Engine(config).correct_outputs(
+                    image, point_previews=source_dtype in POINT_PREVIEW_DTYPES,
+                    preview_before_warmth=capture_base if live_warmth else None,
+                )
                 del image
                 for mode, result in outputs:
                     target = targets[mode]
                     combined_preview = target
-                    if result.point_luts:
+                    if base is not None or result.point_luts:
                         # 预览从编码前像素缩图，等权与加权各自保留一份。
                         combined_preview = output_dir / "previews" / f"{index}-{mode}.png"
                         combined_preview.parent.mkdir(exist_ok=True)
-                        _thumbnail(result.image).save(combined_preview)
+                        _save_preview(base if base is not None else _thumbnail(result.image), combined_preview)
                     save_image(target, result.image)
                     reports.append(f"\n{index}. {target.name}\n{_report(result, config)}")
                     if mode == "equal" and debug.effective_weighting == "both" and result.mask_info.weighted_variant is None:
