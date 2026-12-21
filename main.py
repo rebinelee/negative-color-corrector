@@ -28,6 +28,7 @@ from core.image_io import (
     normalize_output_filename as _normalize_output_filename,
 )
 from core.pipeline import PipelineOptions, build_correction_config
+from core.model_provider import PROVIDERS, canonical_provider
 
 
 def main():
@@ -56,14 +57,12 @@ def main():
                         choices=["auto", "heuristic", "vlm_api"],
                         help="偏色检测后端")
     parser.add_argument("--provider", default=None,
-                        choices=["auto", "openrouter", "openai",
-                                 "gemini", "deepseek", "custom", "ollama"],
-                        help="API Provider: auto=按地址或模型自动选择; "
-                             "显式指定后由该 Provider 决定 API Key、地址和默认模型")
+                        type=canonical_provider, choices=["auto", *PROVIDERS],
+                        help="auto 按地址或模型自动选择，local 使用本地 OpenAI 兼容服务，可免密")
     parser.add_argument("--api-key", default=None,
                         help="VL 模型 API Key")
     parser.add_argument("--api-base", default=None,
-                        help="VL 模型 API 地址")
+                        help="VL 模型 API 基础地址，例如 http://127.0.0.1:1234/v1")
     parser.add_argument("--model", default=None,
                         help="VL 模型名")
     parser.add_argument("--reasoning-effort", "--thinking-effort",

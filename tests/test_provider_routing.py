@@ -9,7 +9,9 @@ from PIL import Image
 
 from core.cast_detector import _call_vlm_api
 from core.config_manager import AppConfig
-from core.model_provider import PROVIDERS
+from core.model_provider import (
+    APIConfig, PROVIDERS, fetch_available_models, get_suitable_cast_models, provider_for_base,
+)
 from core.pipeline import PipelineOptions, resolve_vlm
 from main import main
 
@@ -81,12 +83,67 @@ class ProviderRoutingTests(unittest.TestCase):
             self.resolve()
         self.manager.get_api_key.assert_not_called()
 
-    def test_keyless_ollama_overrides(self):
-        self.args.provider = "ollama"
+    def test_keyless_local_overrides(self):
+        self.args.provider = "local"
         for base in ("http://127.0.0.1:11434/v1", "http://lan.example:9000/v1"):
             self.args.api_base = base
             self.assertEqual(self.resolve(), ("llava", base, ""))
         self.manager.get_api_key.assert_not_called()
+
+    def test_auto_recognizes_loopback_without_reading_cloud_keys(self):
+        self.args.model = "vendor/vision:latest"
+        for base in ("http://localhost:1234/v1", "https://127.0.0.1:9000/api/v1", "http://[::1]:8080/v1"):
+            with self.subTest(base=base):
+                self.args.api_base = base
+                self.assertEqual(provider_for_base(base), "local")
+                self.assertEqual(self.resolve(), (self.args.model, base, ""))
+        self.manager.get_api_key.assert_not_called()
+        self.assertEqual(provider_for_base("http://localhost.example:1234/v1"), "custom")
+
+    def test_local_rejects_official_cloud_addresses(self):
+        self.args.provider = "local"
+        self.args.api_base = PROVIDERS["openai"].base_url
+        with self.assertRaisesRegex(ValueError, "不匹配"):
+            self.resolve()
+        self.manager.get_api_key.assert_not_called()
+
+    @patch("core.model_provider.requests.get")
+    def test_local_openai_model_list_keeps_arbitrary_ids_and_optional_key(self, get):
+        get.return_value.status_code = 200
+        get.return_value.json.return_value = {"data": [{"id": "my-model"}, {"id": "vendor/vision"}]}
+        cfg = APIConfig(provider_id="local", api_key="test-key",
+                        base_url="http://localhost:1234/ai/v1/chat/completions")
+        self.assertEqual(get_suitable_cast_models(cfg), ["my-model", "vendor/vision"])
+        get.assert_called_once_with("http://localhost:1234/ai/v1/models",
+                                    headers={"Authorization": "Bearer test-key"}, timeout=10)
+
+    @patch("core.model_provider.requests.get")
+    def test_legacy_ollama_model_list(self, get):
+        self.assertNotIn("ollama", PROVIDERS)
+        cfg = APIConfig.from_dict({"provider_id": "ollama"})
+        self.assertEqual(cfg.provider_id, "local")
+        self.assertEqual(cfg.model, "llava")
+        get.return_value.status_code = 200
+        get.return_value.json.return_value = {"models": [{"name": "llava:latest"}]}
+        self.assertEqual(fetch_available_models(cfg), ["llava:latest"])
+        get.assert_called_once_with("http://localhost:11434/v1/models", headers={}, timeout=10)
+
+    @patch("core.cast_detector.requests.post")
+    def test_local_retries_without_unsupported_json_mode(self, post):
+        rejected = Mock(ok=False, status_code=422)
+        rejected.json.return_value = {"detail": [{"loc": ["body", "response_format", "type"]}]}
+        accepted = Mock(ok=True)
+        accepted.json.return_value = {"choices": [{"message": {"content": '{"cast":"ok"}'}}]}
+        post.side_effect = [rejected, accepted]
+        url = "http://127.0.0.1:8080/proxy/v1/chat/completions"
+        self.assertEqual(_call_vlm_api(url, "key", "vision", "prompt", "image"), '{"cast":"ok"}')
+        first, retry = post.call_args_list
+        self.assertEqual(first.args, (url,))
+        self.assertEqual(retry.args, first.args)
+        self.assertNotIn("response_format", retry.kwargs["json"])
+        self.assertEqual(first.kwargs, {
+            **retry.kwargs, "json": {**retry.kwargs["json"], "response_format": {"type": "json_object"}}
+        })
 
     def run_cli(self, folder, *args):
         source = Path(folder) / "input.jpg"
@@ -104,7 +161,7 @@ class ProviderRoutingTests(unittest.TestCase):
         return stderr.getvalue()
 
     @patch("core.cast_detector.requests.post")
-    def test_ollama_readme_command_uses_default_endpoint_for_mask_only(self, post):
+    def test_legacy_ollama_command_uses_default_endpoint_for_mask_only(self, post):
         post.return_value.json.return_value = {
             "choices": [{"message": {"content": '{"regions":[{"center":[0.5,0.5]}]}'}}]}
         with TemporaryDirectory() as folder:
@@ -116,36 +173,37 @@ class ProviderRoutingTests(unittest.TestCase):
         self.assertIn("vlm_gray", self.stdout)
 
     @patch("core.cast_detector.requests.post")
-    def test_keyless_ollama_not_enabled_for_offline_mode(self, post):
+    def test_keyless_local_not_enabled_for_offline_mode(self, post):
         for mode in ("heuristic", "auto"):
             with self.subTest(mode=mode), TemporaryDirectory() as folder:
-                self.run_cli(folder, "-d", mode, "--provider", "ollama")
+                self.run_cli(folder, "-d", mode, "--provider", "local")
         post.assert_not_called()
 
     @patch("core.cast_detector.requests.post")
-    def test_keyless_ollama_mask_failure_falls_back_locally(self, post):
-        post.side_effect = ConnectionError("Ollama unavailable")
+    def test_keyless_local_mask_failure_falls_back_locally(self, post):
+        post.side_effect = ConnectionError("Local service unavailable")
         with TemporaryDirectory() as folder:
-            self.run_cli(folder, "-w", "none", "-d", "vlm_api", "--provider", "ollama")
+            self.run_cli(folder, "-w", "none", "-d", "vlm_api", "--provider", "local")
         self.assertEqual(post.call_count, 2)
         self.assertRegex(self.stdout, r"色罩分析: (edge|global)")
         for request in post.call_args_list:
             self.assertEqual(request.args[0], "http://localhost:11434/v1/chat/completions")
 
     @patch("core.cast_detector.requests.post")
-    def test_ollama_request_uses_override_without_authorization(self, post):
+    def test_local_request_uses_override_without_authorization(self, post):
         post.return_value.json.side_effect = [
             {"choices": [{"message": {"content": '{"regions":[{"center":[0.5,0.5]}]}'}}]},
             {"choices": [{"message": {"content": '{"cast":"ok"}'}}]},
         ]
-        base = "http://127.0.0.1:11434/v1"
+        base = "http://127.0.0.1:1234/v1"
         with TemporaryDirectory() as folder:
             self.run_cli(folder, "-d", "vlm_api", "-w", "natural",
-                         "--provider", "ollama", "--api-base", base)
+                         "--provider", "local", "--api-base", base, "--model", "vendor/my-model")
         self.assertEqual(post.call_count, 2)
         self.assertIn("vlm_gray", self.stdout)
         for request in post.call_args_list:
             self.assertEqual(request.args[0], base + "/chat/completions")
+            self.assertEqual(request.kwargs["json"]["model"], "vendor/my-model")
             self.assertNotIn("Authorization", request.kwargs["headers"])
             self.assertEqual(request.kwargs["json"]["temperature"], 0.1)
             self.assertNotIn("max_tokens", request.kwargs["json"])

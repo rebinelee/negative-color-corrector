@@ -16,7 +16,7 @@ import requests
 import numpy as np
 from .debug_log import diagnostic, event, strip_reasoning
 from PIL import Image
-from .model_provider import PROVIDERS, provider_for_base
+from .model_provider import PROVIDERS, api_endpoint, provider_for_base
 
 # ─── 数据类型 ──────────────────────────────────────────────
 
@@ -163,7 +163,7 @@ class HeuristicCastDetector(CastDetector):
 class VLModelCastDetector(CastDetector):
     """
     使用视觉语言模型的 API 进行偏色检测。
-    兼容 OpenRouter / OpenAI / Ollama 等。
+    兼容 OpenRouter、OpenAI 和本地 OpenAI 兼容服务。
     """
 
     def __init__(self, api_base: str = "", api_key: str = "",
@@ -456,32 +456,32 @@ def _encode_image_bytes(
     return buf.getvalue()
 
 
-def _is_temperature_error(error: object) -> bool:
+def _is_parameter_error(error: object, parameter: str) -> bool:
     """只检查错误定位和消息，忽略校验失败时 input 中回显的请求体。"""
     if isinstance(error, str):
-        return "temperature" in error.lower()
+        return parameter in error.lower()
     if isinstance(error, list):
-        return any(_is_temperature_error(item) for item in error)
+        return any(_is_parameter_error(item, parameter) for item in error)
     if not isinstance(error, dict):
         return False
     if error.get("param"):
-        return error["param"] == "temperature"
+        return str(error["param"]).split(".")[0] == parameter
     loc = error.get("loc")
     if isinstance(loc, list) and loc and loc != ["body"]:
-        return loc in (["temperature"], ["body", "temperature"])
-    return any(_is_temperature_error(error.get(key)) for key in ("message", "msg", "detail"))
+        return loc[0] == parameter or loc[:2] == ["body", parameter]
+    return any(_is_parameter_error(error.get(key), parameter) for key in ("message", "msg", "detail"))
 
 
-def _temperature_rejected(resp: requests.Response) -> bool:
-    """仅在参数校验错误指向 temperature 时使用服务端默认温度。"""
+def _parameter_rejected(resp: requests.Response, parameter: str) -> bool:
+    """仅在参数校验错误指向指定字段时才允许省略该字段重试。"""
     if resp.status_code not in (400, 422):
         return False
     try:
         data = resp.json()
     except ValueError:
-        return _is_temperature_error(resp.text)
+        return _is_parameter_error(resp.text, parameter)
     error = data.get("error", data) if isinstance(data, dict) else data
-    rejected = _is_temperature_error(error)
+    rejected = _is_parameter_error(error, parameter)
     if rejected or not isinstance(error, dict) or error.get("param"):
         return rejected
 
@@ -492,8 +492,8 @@ def _temperature_rejected(resp: requests.Response) -> bool:
         try:
             raw = json.loads(raw)
         except ValueError:
-            return _is_temperature_error(raw)
-    return _is_temperature_error(raw.get("error", raw) if isinstance(raw, dict) else raw)
+            return _is_parameter_error(raw, parameter)
+    return _is_parameter_error(raw.get("error", raw) if isinstance(raw, dict) else raw, parameter)
 
 
 def _call_vlm_api(
@@ -505,10 +505,7 @@ def _call_vlm_api(
     timeout: int = 30,
     reasoning_effort: str = "auto",
 ) -> str:
-    """调用 OpenAI 兼容的 VL 模型 API
-
-    支持 OpenRouter / OpenAI / Ollama / 自定义等
-    """
+    """调用 OpenAI 兼容的 VL 模型 API。"""
     headers = {
         "Content-Type": "application/json",
     }
@@ -517,8 +514,9 @@ def _call_vlm_api(
 
     if api_base and not api_base.strip():
         raise RuntimeError("VLM API 地址不能仅包含空白字符")
-    base = (api_base or PROVIDERS["openrouter"].base_url).strip().rstrip("/")
-    is_openrouter = provider_for_base(base) == "openrouter"
+    base = (api_base or PROVIDERS["openrouter"].base_url).strip()
+    provider = provider_for_base(base)
+    is_openrouter = provider == "openrouter"
     if is_openrouter:
         headers["HTTP-Referer"] = "https://github.com/rebinelee/negative-color-corrector"
         headers["X-Title"] = "Negative Color Corrector"
@@ -563,7 +561,7 @@ def _call_vlm_api(
             payload["reasoning_effort"] = effort
 
     # 确定 API URL
-    url = f"{base}/chat/completions"
+    url = api_endpoint(base, "chat/completions")
 
     def send():
         # 只记录文本和请求参数，不能序列化 headers 或含图片的 messages。
@@ -574,12 +572,17 @@ def _call_vlm_api(
         event("vlm_http", status=getattr(response, "status_code", None))
         return response
 
-    resp = send()
-    if not resp.ok and _temperature_rejected(resp):
-        diagnostic("[VLM] 接口拒绝 temperature，改用默认温度重试")
-        payload = payload.copy()
-        del payload["temperature"]
+    # 部分本地或自建接口不实现 JSON 模式，提示词仍要求输出 JSON。
+    optional = ("temperature", "response_format") if provider in ("local", "custom") else ("temperature",)
+    while True:
         resp = send()
+        if resp.ok:
+            break
+        rejected = [p for p in optional if p in payload and _parameter_rejected(resp, p)]
+        if not rejected:
+            break
+        diagnostic(f"[VLM] 接口拒绝 {', '.join(rejected)}，省略后重试")
+        payload = {k: v for k, v in payload.items() if k not in rejected}
     if not resp.ok:
         # 尝试提取 API 返回的错误信息
         try:

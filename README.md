@@ -74,7 +74,7 @@
 
 **色罩补偿的核心是找到一处「真实中性灰」作为参考。** 采样逐级回退：
 
-策略 A — VLM 定位中性灰（已配置 API Key 或显式启用无密钥 Ollama 时为首选）：
+策略 A — VLM 定位中性灰（已配置 API Key 或显式启用免密本地模型时为首选）：
 ```
 1. 默认用非 VLM 算法对反相图做预校色（通道补偿 + 智能色阶），
    生成一张已白平衡的 8-bit 预览图；
@@ -398,12 +398,12 @@ python main.py scan.tiff -w none -d vlm_api --provider openai
 python main.py scan.tiff -w none -d vlm_api --provider deepseek
 # DeepSeek 默认模型: deepseek-flash；Key 可用环境变量 DEEPSEEK_API_KEY
 
-# 本地 Ollama（无需 API Key，默认地址 http://localhost:11434/v1）
+# 本地 OpenAI 兼容服务，模型名换成服务实际提供的视觉模型 ID
 # -w none 只用模型定位中性灰，跳过最终偏色检测
-python main.py scan.tiff -w none -d vlm_api --provider ollama --model llava
+python main.py scan.tiff -w none -d vlm_api --provider local --api-base http://127.0.0.1:1234/v1 --model my-vision-model
 
-# 同时使用 Ollama 定位中性灰和检测最终偏色
-python main.py scan.tiff -w natural -d vlm_api --provider ollama --model llava
+# 使用默认的 Ollama 地址 http://localhost:11434/v1，同时定位中性灰和检测最终偏色
+python main.py scan.tiff -w natural -d vlm_api --provider local --model llava
 
 # 自定义 OpenAI 兼容接口（配合 config.json5 的 custom_api_base）
 python main.py scan.tiff -w none -d vlm_api --provider custom --model my-model
@@ -415,6 +415,10 @@ python main.py scan.tiff -w none -d vlm_api --api-key YOUR_KEY --model gemini-2.
 python -m pip install "gradio>=4.22.0"
 python -X utf8 main.py --gui
 ```
+
+`local` 适用于 Ollama、LM Studio、llama.cpp、vLLM 等提供 OpenAI 兼容接口的本地或局域网服务。服务需支持 `/chat/completions`，模型需能读取 `image_url` 中的 Base64 图片并按提示返回 JSON。基础地址应包含服务要求的路径（通常是 `/v1`），也可以直接填写完整的对话地址。默认模型为 `llava`。旧命令和配置中的 `ollama` 仍可用。
+
+`--provider auto` 会将任意端口的 `localhost`、IPv4 回环地址和 `[::1]` 识别为本地服务。局域网地址请显式指定 `--provider local`。免密调用需选择 `-d vlm_api`。如需鉴权，可传入 `--api-key` 或在配置中设置 `providers.local_api_key`。沿用原有自定义密钥时，请显式选择 `custom`。
 
 CLI 全部处理成功时退出码为 `0`。指定的输入路径不存在，或任一图片读取、校色、保存失败时，CLI 会向标准错误输出原因，继续处理其余图片，最后返回 `1`。批量处理会汇总实际处理的图片中成功和失败的张数。命令行参数用法错误返回 `2`。
 
@@ -523,22 +527,22 @@ Web UI 和 CLI 每批都重新读取 `~/.negative-corrector/config.json5`，也�
 
 - 下拉框选择「跟随配置」、数字或文本留空时沿用配置。显式选择 `auto`、关闭暖调、输入 `0` 等都会覆盖对应字段。「恢复配置文件设置」清除页面覆盖项。页面操作不会改写已有配置。
 - 胶片、暖调开关、风格、强度和色阶裁剪来自 `correction`。检测方式、迭代次数、偏色容忍度、服务商、模型、思考强度、地址和超时来自 `detector`。超时对色罩分析和最终偏色检测均生效。
-- 选择「无色偏」会跳过最终偏色检测。关闭「叠加暖调」只关闭风格叠加。即使最终检测选择启发式算法，已配置可用密钥时仍会发送预览图进行色罩分析。显式选择视觉模型 API 和 Ollama 可免密运行。
+- 选择「无色偏」会跳过最终偏色检测。关闭「叠加暖调」只关闭风格叠加。即使最终检测选择启发式算法，已配置可用密钥时仍会发送预览图进行色罩分析。选择「视觉模型 API」和「本地 (OpenAI 兼容)」可免密运行。
 - 自动选择服务商时先按 API 地址匹配，再按模型名推断。只读取目标服务的密钥。切换服务时如需忽略 `detector.api_base`，勾选「地址留空时改用所选服务的默认地址」。自定义服务默认使用 `providers.custom_api_base`。
 - 保存的自定义密钥仅用于同协议、主机和端口的地址。切换到其他来源时，请输入该服务对应的临时密钥。页面不显示已保存密钥，临时密钥在本批次结束或修改服务、地址、模型时清空。
 - 单张可修改导出文件名，留空沿用原名。16 位结果支持 TIFF 或 PNG。勾选「批量处理时同时生成 ZIP」可一次下载全部成功结果。浏览器通过下载保存文件，CLI 仍默认写入输入目录下的 `_corrected/`。
 
-例如，使用本地 OpenAI 兼容服务时，可将以下配置写入 `config.json5`，并在启动程序前设置环境变量 `NCC_API_KEY`。
+以下是本地 OpenAI 兼容服务的 `config.json5` 示例。免密时可省略 `providers`。如需鉴权，在启动前设置环境变量 `LOCAL_API_KEY`。切换协议、主机或端口后，程序不会转发已保存的本地密钥。
 
 ```json5
 {
   providers: {
-    custom_api_base: "http://localhost:8000/v1",
-    custom_api_key: "${NCC_API_KEY}",
+    local_api_key: "${LOCAL_API_KEY}",
   },
   detector: {
     mode: "vlm_api",
-    provider: "custom",
+    provider: "local",
+    api_base: "http://127.0.0.1:1234/v1",
     model: "my-vision-model",
     timeout: 60,
   },

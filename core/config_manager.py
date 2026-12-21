@@ -15,6 +15,8 @@ from typing import Optional, Any
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
+from .model_provider import canonical_provider
+
 
 # ─── 默认配置文件路径 ─────────────────────────────────────
 
@@ -28,7 +30,7 @@ DEFAULT_CONFIG_PATH = os.path.join(DEFAULT_CONFIG_DIR, "config.json5")
 class DetectorConfig:
     """偏色检测器配置"""
     mode: str = "auto"           # auto | heuristic | onnx | vlm_api
-    provider: str = "auto"       # auto | openrouter | openai | gemini | deepseek | custom | ollama
+    provider: str = "auto"       # auto | openrouter | openai | gemini | deepseek | custom | local
     model: str = "openai/gpt-4o-mini"
     reasoning_effort: str = "auto"  # auto | off | minimal | low | medium | high
     api_base: str = ""           # 自定义 API 地址
@@ -56,6 +58,7 @@ class ProvidersConfig:
     deepseek_api_key: str = "${DEEPSEEK_API_KEY}"
     custom_api_key: str = "${NCC_API_KEY}"
     custom_api_base: str = ""
+    local_api_key: str = ""
 
 
 REFERENCE_WEIGHTINGS = ("equal", "weighted", "both")
@@ -250,6 +253,9 @@ DEFAULT_CONFIG_CONTENT = """// ~/.negative-corrector/config.json5
     // 自定义 API Key（OpenAI 兼容接口）
     custom_api_key: "${NCC_API_KEY}",
     custom_api_base: "",
+
+    // 本地 OpenAI 兼容服务可免密，需鉴权时可填 "${LOCAL_API_KEY}"
+    local_api_key: "",
   },
 
   // ─── 偏色检测器 ───
@@ -257,7 +263,7 @@ DEFAULT_CONFIG_CONTENT = """// ~/.negative-corrector/config.json5
     // 可选: "auto" | "heuristic" | "onnx" | "vlm_api"
     mode: "auto",
 
-    // API Provider: "auto"(先按地址，再按模型名) | "openrouter" | "openai" | "gemini" | "deepseek" | "custom" | "ollama"
+    // API Provider: "auto"(先按地址，再按模型名) | "openrouter" | "openai" | "gemini" | "deepseek" | "custom" | "local"
     // 显式指定后，由该 Provider 决定 API Key、地址和默认模型
     provider: "auto",
 
@@ -268,7 +274,7 @@ DEFAULT_CONFIG_CONTENT = """// ~/.negative-corrector/config.json5
     // auto 表示不发送该参数（使用模型默认值）；off 表示显式关闭思考
     reasoning_effort: "auto",
 
-    // 自定义 API 地址（留空使用provider默认地址）
+    // API 基础地址，例如 http://127.0.0.1:1234/v1，local 留空时使用 http://localhost:11434/v1
     api_base: "",
 
     // API 超时（秒）
@@ -421,6 +427,7 @@ class ConfigManager:
             "gemini": "gemini_api_key",
             "deepseek": "deepseek_api_key",
             "custom": "custom_api_key",
+            "local": "local_api_key",
         }
 
         env_map = {
@@ -501,10 +508,11 @@ class ConfigManager:
                 custom_api_base=str(
                     providers_data.get("custom_api_base", "")
                 ),
+                local_api_key=str(providers_data.get("local_api_key", "")),
             ),
             detector=DetectorConfig(
                 mode=str(detector_data.get("mode", "auto")),
-                provider=str(detector_data.get("provider", "auto")),
+                provider=canonical_provider(str(detector_data.get("provider", "auto"))),
                 model=str(detector_data.get("model", "openai/gpt-4o-mini")),
                 reasoning_effort=str(
                     detector_data.get("reasoning_effort", "auto")

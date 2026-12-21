@@ -5,7 +5,7 @@ from typing import Optional
 
 from .config_manager import AppConfig, ConfigManager, DebugConfig
 from .engine import CorrectionConfig
-from .model_provider import PROVIDERS, api_origin, provider_for_base
+from .model_provider import PROVIDERS, api_origin, canonical_provider, provider_for_base
 
 
 @dataclass
@@ -35,8 +35,8 @@ def resolve_vlm(options: PipelineOptions, cfg: AppConfig, cfg_mgr: ConfigManager
                 *, require_vlm: bool = False) -> tuple[str, str, str]:
     """先确定目标服务，再读取该服务的密钥。"""
 
-    configured = cfg.detector.provider or "auto"
-    provider_id = options.provider or configured
+    configured = canonical_provider(cfg.detector.provider or "auto")
+    provider_id = canonical_provider(options.provider or configured)
     model = options.model or cfg.detector.model
     base = cfg.detector.api_base if options.api_base is None else options.api_base
     if base and not base.strip():
@@ -63,8 +63,8 @@ def resolve_vlm(options: PipelineOptions, cfg: AppConfig, cfg_mgr: ConfigManager
         if not base:
             raise ValueError("Custom Provider 需要 API 地址（--api-base 或 providers.custom_api_base）")
         target = provider_for_base(base)
-    # Ollama 的本地别名、局域网主机和非默认端口都属于非预置地址。
-    if target and target != provider_id and not (provider_id == "ollama" and target == "custom"):
+    # local 可显式使用局域网地址，custom 也可对本机接口使用已绑定的自定义密钥。
+    if target and target != provider_id and {target, provider_id} != {"local", "custom"}:
         raise ValueError(
             f"API 地址与 Provider {provider_id} 不匹配，请检查 API 地址（--api-base 或 detector.api_base）。"
             "使用第三方代理时请配置 custom Provider 和对应密钥。"
@@ -75,6 +75,12 @@ def resolve_vlm(options: PipelineOptions, cfg: AppConfig, cfg_mgr: ConfigManager
     ):
         model = provider.default_model
     key = (options.api_key or "").strip()
+    if not key and provider_id == "local" and cfg.providers.local_api_key:
+        # 本地服务可免密。切换协议、主机或端口时不转发已保存的密钥。
+        saved_base = cfg.detector.api_base.strip() or provider.base_url
+        saved_provider = provider_for_base(saved_base) if configured == "auto" else configured
+        if saved_provider == "local" and api_origin(saved_base) == api_origin(base or provider.base_url):
+            key = cfg_mgr.get_api_key("local").strip()
     if not key and provider.requires_key:
         if provider_id == "custom":
             # 临时覆盖地址不能成为已保存密钥的信任依据。

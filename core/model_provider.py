@@ -2,11 +2,11 @@
 模型 Provider 管理 — Model Provider
 
 管理 VL 模型的 Provider 选择、API 配置、模型列表。
-支持多个后端：OpenRouter / OpenAI / Gemini / Ollama / 自定义
+支持多个后端：OpenRouter / OpenAI / Gemini / DeepSeek / 本地及自定义 OpenAI 兼容服务
 """
 
 from dataclasses import dataclass, field
-from typing import Optional
+from ipaddress import ip_address
 from urllib.parse import urlsplit
 import requests
 
@@ -64,9 +64,9 @@ PROVIDERS = {
         api_key_env="DEEPSEEK_API_KEY",
         default_model="deepseek-flash",
     ),
-    "ollama": Provider(
-        id="ollama",
-        label="Ollama (本地)",
+    "local": Provider(
+        id="local",
+        label="本地 (OpenAI 兼容)",
         base_url="http://localhost:11434/v1",
         api_key_env="",
         requires_key=False,
@@ -82,6 +82,18 @@ PROVIDERS = {
 }
 
 
+def canonical_provider(provider_id: str) -> str:
+    """兼容旧版 CLI 和配置文件，服务列表只展示 local。"""
+    return "local" if provider_id == "ollama" else provider_id
+
+
+def api_endpoint(base: str, endpoint: str) -> str:
+    """兼容基础地址和完整的对话地址，保留反向代理路径和查询参数。"""
+    url = urlsplit(base.strip())
+    path = url.path.rstrip("/").removesuffix("/chat/completions")
+    return url._replace(path=f"{path}/{endpoint}", fragment="").geturl()
+
+
 def api_origin(base: str) -> tuple[str, str, int]:
     url = urlsplit(base)
     if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
@@ -93,6 +105,14 @@ def api_origin(base: str) -> tuple[str, str, int]:
 def provider_for_base(base: str) -> str:
     """按协议、主机和端口匹配，避免把代理路径或相似域名当作官方服务。"""
     origin = api_origin(base)
+    host = origin[1]
+    if host in ("localhost", "localhost."):
+        return "local"
+    try:
+        if ip_address(host).is_loopback:
+            return "local"
+    except ValueError:
+        pass  # 普通域名不做 DNS 查询，局域网服务可显式选择 local。
     for provider in PROVIDERS.values():
         if provider.base_url and origin == api_origin(provider.base_url):
             return provider.id
@@ -106,10 +126,15 @@ class APIConfig:
     """用户在 UI 上配置的 API 信息"""
     provider_id: str = "openrouter"   # 选择的 Provider
     api_key: str = ""                 # API Key
-    base_url: str = ""                # 自定义 URL（custom provider 用）
-    model: str = "openai/gpt-4o-mini"  # 具体模型名
+    base_url: str = ""                # 覆盖 Provider 的默认地址
+    model: str = ""                   # 留空使用所选 Provider 的默认模型
     timeout: int = 30                 # 超时秒数
     reasoning_effort: str = "auto"    # auto | off | minimal | low | medium | high
+
+    def __post_init__(self):
+        self.provider_id = canonical_provider(self.provider_id)
+        if not self.model and self.provider_id in PROVIDERS:
+            self.model = PROVIDERS[self.provider_id].default_model
 
     def to_dict(self) -> dict:
         return {
@@ -127,7 +152,7 @@ class APIConfig:
             provider_id=data.get("provider_id", "openrouter"),
             api_key=data.get("api_key", ""),
             base_url=data.get("base_url", ""),
-            model=data.get("model", "openai/gpt-4o-mini"),
+            model=data.get("model", ""),
             timeout=data.get("timeout", 30),
             reasoning_effort=data.get("reasoning_effort", "auto"),
         )
@@ -150,19 +175,19 @@ def fetch_available_models(api_config: APIConfig) -> list[str]:
 
     try:
         headers = {}
-        if provider.requires_key and api_config.api_key:
+        if api_config.api_key:
             headers["Authorization"] = f"Bearer {api_config.api_key}"
 
         base_url = api_config.base_url or provider.base_url
-        url = f"{base_url.rstrip('/')}/models"
+        url = api_endpoint(base_url, "models")
 
         resp = requests.get(url, headers=headers, timeout=10)
         if resp.status_code == 200:
             data = resp.json()
-            if api_config.provider_id in ("openrouter", "openai", "gemini"):
-                return [m["id"] for m in data.get("data", [])]
-            elif api_config.provider_id == "ollama":
-                return [m["name"] for m in data.get("models", [])]
+            if isinstance(data.get("data"), list):
+                return [m["id"] for m in data["data"]]
+            if provider.id == "local" and isinstance(data.get("models"), list):
+                return [m["name"] for m in data["models"]]
     except Exception as e:
         print(f"[ModelProvider] 获取模型列表失败: {e}")
 
@@ -199,7 +224,7 @@ def get_default_models(provider_id: str) -> list[str]:
             "deepseek-chat",
             "deepseek-reasoner",
         ],
-        "ollama": [
+        "local": [
             "llava",
             "llava:13b",
             "bakllava",
@@ -207,7 +232,7 @@ def get_default_models(provider_id: str) -> list[str]:
         ],
         "custom": [],
     }
-    return defaults.get(provider_id, [])
+    return defaults.get(canonical_provider(provider_id), [])
 
 
 def get_suitable_cast_models(api_config: APIConfig) -> list[str]:
@@ -216,6 +241,9 @@ def get_suitable_cast_models(api_config: APIConfig) -> list[str]:
     偏色检测不需要最强模型，gpt-4o-mini / llava 级别就够了。
     """
     all_models = fetch_available_models(api_config)
+    if api_config.provider_id == "local":
+        # 本地模型可任意命名，不能根据名称排除视觉模型。
+        return all_models
     # 过滤视觉模型
     keywords = ["vision", "vl", "vlm", "mini", "flash",
                 "llava", "moondream", "4o", "gemini", "deepseek"]

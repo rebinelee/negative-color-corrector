@@ -38,7 +38,7 @@ class WebPipelineTests(unittest.TestCase):
             },
             detector: {
                 mode: "heuristic", max_iterations: 4, cast_threshold: 0.35,
-                timeout: 63, provider: "ollama", model: 'llava:13b', reasoning_effort: "high",
+                timeout: 63, provider: "local", model: 'llava:13b', reasoning_effort: "high",
             },
         }""", encoding="utf-8")
         env = patch.dict(os.environ, {
@@ -121,7 +121,7 @@ class WebPipelineTests(unittest.TestCase):
                    side_effect=[{"regions": regions}, {"regions": []}]):
             pairs, report = correct_files(
                 [self.source, self.source], _options({"film_type": "negative", "warmth_style": "none",
-                                                      "detector_mode": "vlm_api", "provider": "ollama"}),
+                                                      "detector_mode": "vlm_api", "provider": "local"}),
                 self.root,
             )
         self.assertEqual(len(pairs), 2, report)
@@ -140,7 +140,7 @@ class WebPipelineTests(unittest.TestCase):
     def test_three_valid_points_still_enable_previews_after_filtering(self):
         regions = [{"center": [x, 0.5]} for x in (0.25, -1, 0.5, 0.75)]
         with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}):
-            pairs, report = self.web(detector_mode="vlm_api", provider="ollama", warmth_style="none")
+            pairs, report = self.web(detector_mode="vlm_api", provider="local", warmth_style="none")
         self.assertEqual(len(pairs), 1, report)
         self.assertEqual(pairs[0].points, ((0.25, 0.5), (0.5, 0.5), (0.75, 0.5)))
         self.assertEqual(len(pairs[0].point_luts), 3)
@@ -186,7 +186,7 @@ class WebPipelineTests(unittest.TestCase):
         self.source = self.root / "many.tif"
         pixels = np.random.default_rng(8).integers(0, 65536, (100, 160, 3), dtype=np.uint16)
         tifffile.imwrite(self.source, pixels, photometric="rgb")
-        options = _options({"detector_mode": "vlm_api", "provider": "ollama", "warmth_style": "none"})
+        options = _options({"detector_mode": "vlm_api", "provider": "local", "warmth_style": "none"})
         config, _ = build_correction_config(ConfigManager(), options)
         for count in (4, 128):
             points = tuple((i / 160, 0.5) for i in range(1, count + 1))
@@ -211,7 +211,7 @@ class WebPipelineTests(unittest.TestCase):
                 '{"center":[0.25,0.25],"description":"gray card"}]}'
             )}}],
         }
-        pairs, report = self.web(detector_mode="vlm_api", provider="ollama", warmth_style="none")
+        pairs, report = self.web(detector_mode="vlm_api", provider="local", warmth_style="none")
         self.assertEqual(len(pairs), 1, report)
         self.assertIn("vlm_gray", report)
         self.assertEqual(pairs[0].points, ((0.75, 0.75), (0.25, 0.25)))
@@ -228,7 +228,7 @@ class WebPipelineTests(unittest.TestCase):
         with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}), \
              patch("ui.processing._point_thumbnail", side_effect=AssertionError("提前生成单点预览")):
             pairs, report = correct_files([self.source, self.source],
-                                          PipelineOptions(detector_mode="vlm_api", provider="ollama",
+                                          PipelineOptions(detector_mode="vlm_api", provider="local",
                                                           warmth_style="none"), self.root)
             self.assertEqual(len(pairs), 2, report)
             views = PointPreviews(pairs[0])
@@ -277,7 +277,7 @@ class WebPipelineTests(unittest.TestCase):
         Image.fromarray(pixels).save(self.source)
         regions = [{"center": [0.25, 0.25]}, {"center": [0.75, 0.75]}]
         with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}):
-            pairs, report = self.web(detector_mode="vlm_api", provider="ollama", warmth_style="none")
+            pairs, report = self.web(detector_mode="vlm_api", provider="local", warmth_style="none")
         self.assertEqual(len(pairs), 1, report)
         self.assertEqual(len(pairs[0].point_luts), 2)
         combined = _compare(pairs, 0)[1]
@@ -301,7 +301,7 @@ class WebPipelineTests(unittest.TestCase):
             regions = [{"center": [0.25, 0.25], "confidence": score},
                        {"center": [0.75, 0.75], "confidence": 1 - score}]
             with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}):
-                pairs, report = self.web(detector_mode="vlm_api", provider="ollama",
+                pairs, report = self.web(detector_mode="vlm_api", provider="local",
                                          warmth_style="none", debug_enabled="on", reference_weighting="weighted")
             self.assertIn(f"参考点 1 · 置信度 {score:.2f} · 综合权重 {score:.1%}", report)
             outputs.append((read_rgb(pairs[0].target), pairs[0].point_luts))
@@ -318,7 +318,7 @@ class WebPipelineTests(unittest.TestCase):
         regions = [{"center": [0.25, 0.25], "confidence": 0.75},
                    {"center": [0.75, 0.75], "confidence": 0.25}]
         self.config.write_text("""{
-            detector: {mode: 'vlm_api', provider: 'ollama'},
+            detector: {mode: 'vlm_api', provider: 'local'},
             correction: {film_type: 'positive', warmth_style: 'none'},
             debug: {enabled: true, reference_weighting: 'both'},
         }""", encoding="utf-8")
@@ -435,7 +435,7 @@ class WebPipelineTests(unittest.TestCase):
         batch = BatchDownloads()
         with redirect_stdout(StringIO()) as console:
             pairs, report = correct_files([self.source], PipelineOptions(
-                detector_mode="vlm_api", provider="ollama", debug_enabled=True,
+                detector_mode="vlm_api", provider="local", debug_enabled=True,
             ), self.root, downloads=batch)
         self.assertEqual(self.post.call_count, 2)
         self.assertEqual(pairs[0].points, ((0.5, 0.5),))
@@ -481,7 +481,7 @@ class WebPipelineTests(unittest.TestCase):
         )
         with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
             with self.assertRaises(SystemExit) as error:
-                self.cli("--debug", "-d", "vlm_api", "--provider", "ollama")
+                self.cli("--debug", "-d", "vlm_api", "--provider", "local")
         self.assertEqual(error.exception.code, 1)
         self.assertIn("POST https://example.invalid/v1 failed at /", stderr.getvalue())
         for secret in ("firstsecret", "secondsecret"):
@@ -506,7 +506,7 @@ class WebPipelineTests(unittest.TestCase):
 
     def test_debug_single_point_shares_final_vlm_call(self):
         pairs, report = correct_files([self.source], PipelineOptions(
-            debug_enabled=True, reference_weighting="both", detector_mode="vlm_api", provider="ollama",
+            debug_enabled=True, reference_weighting="both", detector_mode="vlm_api", provider="local",
         ), self.root, filename="night.test.png")
         self.assertEqual(self.post.call_count, 2, report)
         self.assertEqual([Path(p.target).name for p in pairs],
@@ -524,7 +524,7 @@ class WebPipelineTests(unittest.TestCase):
         regions = [{"center": [0.25, 0.25], "confidence": 0.9},
                    {"center": [0.75, 0.75], "confidence": 0.1}]
         options = PipelineOptions(debug_enabled=True, reference_weighting="both",
-                                  detector_mode="vlm_api", provider="ollama")
+                                  detector_mode="vlm_api", provider="local")
         cfg, _ = build_correction_config(ConfigManager(), options)
         cast = CastResult("ok", 0, 1, 1, "equal-only observation")
         with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}), \
@@ -556,7 +556,7 @@ class WebPipelineTests(unittest.TestCase):
             self.assertEqual(detect.call_count, 3)  # 引擎、Web、CLI 各一次
 
             single, report = self.web(debug_enabled="on", reference_weighting="weighted",
-                                      detector_mode="vlm_api", provider="ollama")
+                                      detector_mode="vlm_api", provider="local")
             self.assertEqual(len(single), 1, report)
             self.assertIn("equal-only observation", report)
             self.assertNotIn("未独立检测", report)
@@ -575,7 +575,7 @@ class WebPipelineTests(unittest.TestCase):
         with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}) as locate, \
              patch("core.cast_detector.VLModelCastDetector.detect",
                    return_value=CastResult("blue", 0.6, 1, 0.4)) as detect:
-            options = dict(detector_mode="vlm_api", provider="ollama", film_type="negative",
+            options = dict(detector_mode="vlm_api", provider="local", film_type="negative",
                            warmth_enabled="on", warmth_style="natural")
             pairs, report = self.web(debug_enabled="on", reference_weighting="both", **options)
             self.assertEqual(len(pairs), 2, report)
@@ -605,7 +605,7 @@ class WebPipelineTests(unittest.TestCase):
         Image.fromarray(self.pixels).save(self.source)
         regions = [{"center": [0.25, 0.25]}, {"center": [0.75, 0.75]}]
         with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}) as locate:
-            pairs, report = self.web(detector_mode="vlm_api", provider="ollama",
+            pairs, report = self.web(detector_mode="vlm_api", provider="local",
                                      warmth_style="none", levels_percentile="0")
             self.assertEqual(len(pairs), 1, report)
             exported = Path(pairs[0].target).read_bytes()
@@ -665,7 +665,7 @@ class WebPipelineTests(unittest.TestCase):
         tifffile.imwrite(self.source, pixels, photometric="rgb")
         regions = [{"center": [0.25, 0.25]}, {"center": [0.75, 0.75]}]
         with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}):
-            pairs, report = self.web(detector_mode="vlm_api", provider="ollama", warmth_style="none")
+            pairs, report = self.web(detector_mode="vlm_api", provider="local", warmth_style="none")
         self.assertEqual(len(pairs), 1, report)
         pair = pairs[0]
         self.assertEqual(pair.points, ((0.25, 0.25), (0.75, 0.75)))
@@ -697,7 +697,7 @@ class WebPipelineTests(unittest.TestCase):
         with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": regions}), \
              patch("core.cast_detector.VLModelCastDetector.detect",
                    return_value=CastResult("blue", 0.6, 1, 0.4)) as detect:
-            pairs, report = self.web(detector_mode="vlm_api", provider="ollama",
+            pairs, report = self.web(detector_mode="vlm_api", provider="local",
                                      film_type="negative", warmth_enabled="on", warmth_style="natural")
             self.assertEqual(len(pairs), 1, report)
             self.assertEqual(len(pairs[0].point_luts), 2)
@@ -757,11 +757,42 @@ class WebPipelineTests(unittest.TestCase):
         self.assertNotIn("reasoning_effort", request["json"])
         self.assertNotIn("temporary-key", report + self.config.read_text(encoding="utf-8"))
 
-    def test_keyless_ollama_runs_and_can_ignore_configured_base(self):
+    def test_local_saved_key_is_bound_to_configured_origin(self):
+        self.config.write_text("""{
+            providers: {local_api_key: "${LOCAL_API_KEY}", custom_api_key: "unrelated"},
+            detector: {mode: "vlm_api", provider: "local", model: "my-vl",
+                       api_base: "http://localhost:1234/v1"},
+        }""", encoding="utf-8")
+        with patch.dict(os.environ, LOCAL_API_KEY="saved-key"):
+            for overrides, expected in [
+                ({}, "Bearer saved-key"),
+                ({"api_base": "http://localhost:8000/v1"}, None),
+                ({"api_base": "http://localhost:8000/v1", "api_key": "temporary"}, "Bearer temporary"),
+            ]:
+                with self.subTest(expected=expected):
+                    self.post.reset_mock()
+                    pairs, report = self.web(warmth_style="none", **overrides)
+                    self.assertEqual(len(pairs), 1, report)
+                    self.post.assert_called_once()
+                    request = self.post.call_args.kwargs
+                    self.assertEqual(request["headers"].get("Authorization"), expected)
+                    self.assertEqual(request["json"]["model"], "my-vl")
+                    self.assertNotIn("saved-key", report + _config_summary())
+
+    def test_legacy_ollama_config_keeps_model_when_selecting_local(self):
+        self.config.write_text("""{
+            detector: {mode: "vlm_api", provider: "ollama", model: "llava:13b"},
+        }""", encoding="utf-8")
+        self.assertEqual(ConfigManager().load().detector.provider, "local")
+        pairs, report = self.web(provider="local", warmth_style="none")
+        self.assertEqual(len(pairs), 1, report)
+        self.assertEqual(self.post.call_args.kwargs["json"]["model"], "llava:13b")
+
+    def test_keyless_local_runs_and_can_ignore_configured_base(self):
         self.config.write_text("""{
             detector: { provider: "openai", api_base: "https://api.openai.com/v1" },
         }""", encoding="utf-8")
-        pairs, report = self.web(detector_mode="vlm_api", provider="ollama",
+        pairs, report = self.web(detector_mode="vlm_api", provider="local",
                                  default_base=True, warmth_style="none")
         self.assertEqual(len(pairs), 1, report)
         self.post.assert_called_once()
@@ -790,7 +821,7 @@ class WebPipelineTests(unittest.TestCase):
 
     def test_reload_and_malformed_config_never_falls_back_to_another_provider(self):
         self.assertIn("正片", self.web()[1])
-        self.config.write_text('{detector:{provider:"ollama"}}', encoding="utf-8")
+        self.config.write_text('{detector:{provider:"local"}}', encoding="utf-8")
         self.assertIn("负片", self.web()[1])
         self.config.write_text('{providers:{custom_api_key:"private-value",', encoding="utf-8")
         with patch.dict(os.environ, OPENROUTER_API_KEY="other"), redirect_stdout(StringIO()) as log:
@@ -836,7 +867,7 @@ class WebPipelineTests(unittest.TestCase):
 
     def test_inherited_iteration_limit_and_explicit_overrides(self):
         self.config.write_text("""{
-            detector: {mode: "heuristic", provider: "ollama", max_iterations: 50},
+            detector: {mode: "heuristic", provider: "local", max_iterations: 50},
             correction: {film_type: "positive", warmth_style: "natural", warmth_enabled: false},
         }""", encoding="utf-8")
         biased = np.full((100, 100, 3), [25, 30, 220], dtype=np.uint8)
@@ -882,7 +913,7 @@ class WebPipelineTests(unittest.TestCase):
             self.assertFalse(pairs)
             self.assertIn(section, report)
         self.config.write_text(
-            '{detector: {mode:"vlm_api", provider:"ollama", timeout:0}}', encoding="utf-8")
+            '{detector: {mode:"vlm_api", provider:"local", timeout:0}}', encoding="utf-8")
         self.assertIn("超时", self.web()[1])
         self.post.assert_not_called()
 
@@ -985,7 +1016,7 @@ class WebPipelineTests(unittest.TestCase):
 
     def test_vlm_preview_config_and_batch_overrides(self):
         self.config.write_text("""{
-            detector: {mode: 'vlm_api', provider: 'ollama'},
+            detector: {mode: 'vlm_api', provider: 'local'},
             correction: {film_type: 'negative', warmth_style: 'none'},
             debug: {enabled: true, vlm_preview: 'original', reference_weighting: 'both'},
         }""", encoding="utf-8")
