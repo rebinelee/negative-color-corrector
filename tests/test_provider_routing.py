@@ -73,6 +73,68 @@ class ProviderRoutingTests(unittest.TestCase):
         self.cfg.detector.api_base = "https://a.example/v1"
         self.assertEqual(self.resolve()[2], "custom-key")
 
+    def test_local_address_cannot_bind_a_custom_key_on_provider_switch(self):
+        self.args.provider = "custom"
+        for provider, base in (("ollama", "http://localhost:11434/v1"),
+                               ("auto", "http://127.0.0.1:1234/v1"),
+                               ("local", "http://lan.example:9000/v1")):
+            with self.subTest(provider=provider):
+                self.cfg.detector.provider = provider
+                self.cfg.detector.api_base = base
+                with self.assertRaisesRegex(ValueError, "--api-key"):
+                    self.resolve()
+        self.manager.get_api_key.assert_not_called()
+        self.cfg.providers.custom_api_base = self.cfg.detector.api_base
+        self.assertEqual(self.resolve()[2], "custom-key")
+
+    def test_explicit_custom_config_can_bind_a_loopback_address(self):
+        self.cfg.detector.provider = "custom"
+        self.cfg.detector.api_base = "http://localhost:1234/v1"
+        self.args.api_base = "http://localhost:1234/v2"
+        self.assertEqual(self.resolve()[2], "custom-key")
+        self.manager.get_api_key.assert_called_once_with("custom")
+
+    def test_reselecting_inferred_provider_preserves_configured_model(self):
+        self.cfg.detector.model = "vendor/vision"
+        self.cfg.detector.api_base = "http://localhost:1234/v1"
+        inferred = self.resolve()
+        self.args.provider = "local"
+        self.assertEqual(self.resolve(), inferred)
+        self.assertEqual(self.resolve()[0], "vendor/vision")
+        self.args.model = "override"
+        self.assertEqual(self.resolve()[0], "override")
+        self.args = PipelineOptions(provider="openai", api_base="")
+        self.assertEqual(self.resolve()[0], PROVIDERS["openai"].default_model)
+
+    def test_valid_local_override_ignores_invalid_saved_origin_and_key(self):
+        self.cfg.providers.local_api_key = "saved-key"
+        self.cfg.detector.api_base = "http://localhost:bad/v1"
+        for provider in ("auto", "local"):
+            with self.subTest(provider=provider):
+                self.cfg.detector.provider = provider
+                self.args = PipelineOptions(provider="local")
+                with self.assertRaises(ValueError):
+                    self.resolve()
+                self.args.api_base = "http://localhost:1234/v1"
+                self.assertEqual(self.resolve()[1:], (self.args.api_base, ""))
+                self.args.api_base = ""
+                self.assertEqual(self.resolve()[1:], (PROVIDERS["local"].base_url, ""))
+        self.manager.get_api_key.assert_not_called()
+
+    @patch("core.cast_detector.requests.post")
+    def test_cli_overrides_invalid_local_address_without_forwarding_key(self, post):
+        self.cfg.detector.provider = "local"
+        self.cfg.detector.api_base = "http://localhost:bad/v1"
+        self.cfg.providers.local_api_key = "saved-key"
+        post.return_value.json.return_value = {
+            "choices": [{"message": {"content": '{"regions":[{"center":[0.5,0.5]}]}'}}]}
+        with TemporaryDirectory() as folder:
+            self.run_cli(folder, "-d", "vlm_api", "-w", "none",
+                         "--api-base", "http://localhost:1234/v1")
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args[0], "http://localhost:1234/v1/chat/completions")
+        self.assertNotIn("Authorization", post.call_args.kwargs["headers"])
+
     @patch("core.cast_detector.requests.post")
     def test_whitespace_base_never_sends_request(self, post):
         with self.assertRaisesRegex(RuntimeError, "空白"):

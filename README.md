@@ -418,7 +418,9 @@ python -X utf8 main.py --gui
 
 `local` 适用于 Ollama、LM Studio、llama.cpp、vLLM 等提供 OpenAI 兼容接口的本地或局域网服务。服务需支持 `/chat/completions`，模型需能读取 `image_url` 中的 Base64 图片并按提示返回 JSON。基础地址应包含服务要求的路径（通常是 `/v1`），也可以直接填写完整的对话地址。默认模型为 `llava`。旧命令和配置中的 `ollama` 仍可用。
 
-`--provider auto` 会将任意端口的 `localhost`、IPv4 回环地址和 `[::1]` 识别为本地服务。局域网地址请显式指定 `--provider local`。免密调用需选择 `-d vlm_api`。如需鉴权，可传入 `--api-key` 或在配置中设置 `providers.local_api_key`。沿用原有自定义密钥时，请显式选择 `custom`。
+`--provider auto` 会将任意端口的 `localhost`、IPv4 回环地址和 `[::1]` 识别为本地服务。局域网地址请显式指定 `--provider local`。免密调用需选择 `-d vlm_api`。如需鉴权，可传入 `--api-key` 或在配置中设置 `providers.local_api_key`。该字段接受字符串或 `null`，留空或填 `null` 表示无密钥。
+
+如需在本机接口使用已保存的自定义密钥，请在配置中设置 `providers.custom_api_base`，或将 `detector.provider` 设为 `custom` 并填写 `detector.api_base`。仅在 CLI 或网页临时切换到 `custom` 不会把自定义密钥发送给原先配置的本地服务。
 
 CLI 全部处理成功时退出码为 `0`。指定的输入路径不存在，或任一图片读取、校色、保存失败时，CLI 会向标准错误输出原因，继续处理其余图片，最后返回 `1`。批量处理会汇总实际处理的图片中成功和失败的张数。命令行参数用法错误返回 `2`。
 

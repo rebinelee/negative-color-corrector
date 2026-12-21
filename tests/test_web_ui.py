@@ -757,6 +757,36 @@ class WebPipelineTests(unittest.TestCase):
         self.assertNotIn("reasoning_effort", request["json"])
         self.assertNotIn("temporary-key", report + self.config.read_text(encoding="utf-8"))
 
+    def test_switching_legacy_ollama_to_custom_requires_bound_or_temporary_key(self):
+        self.config.write_text("""{
+            detector: {mode: "vlm_api", provider: "ollama", api_base: "http://localhost:11434/v1"},
+        }""", encoding="utf-8")
+        with patch.dict(os.environ, NCC_API_KEY="unrelated-key"):
+            pairs, report = self.web(provider="custom", warmth_style="none")
+            self.assertFalse(pairs)
+            self.assertIn("--api-key", report)
+            self.post.assert_not_called()
+            pairs, report = self.web(provider="custom", api_key="temporary", warmth_style="none")
+            self.assertEqual(len(pairs), 1, report)
+            self.post.assert_called_once()
+            self.assertEqual(self.post.call_args.kwargs["headers"]["Authorization"], "Bearer temporary")
+
+    def test_null_local_key_stays_offline_and_invalid_types_are_rejected(self):
+        for key in (None, False, True, 0, [], {}):
+            with self.subTest(key=key):
+                self.config.write_text(json.dumps({
+                    "providers": {"local_api_key": key},
+                    "detector": {"provider": "local", "mode": "heuristic"},
+                }), encoding="utf-8")
+                pairs, report = self.web()
+                self.post.assert_not_called()
+                if key is None:
+                    self.assertEqual(len(pairs), 1, report)
+                    self.assertEqual(ConfigManager().load().providers.local_api_key, "")
+                else:
+                    self.assertFalse(pairs)
+                    self.assertIn("providers.local_api_key", report)
+
     def test_local_saved_key_is_bound_to_configured_origin(self):
         self.config.write_text("""{
             providers: {local_api_key: "${LOCAL_API_KEY}", custom_api_key: "unrelated"},

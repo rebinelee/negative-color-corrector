@@ -477,6 +477,11 @@ class ConfigManager:
         detector_data = data.get("detector", {})
         correction_data = data.get("correction", {})
         debug_data = data.get("debug", {})
+        local_api_key = providers_data.get("local_api_key")
+        if local_api_key is None:
+            local_api_key = ""
+        elif not isinstance(local_api_key, str):
+            raise ValueError("providers.local_api_key 必须是字符串或 null")
 
         return AppConfig(
             debug=DebugConfig(
@@ -508,7 +513,7 @@ class ConfigManager:
                 custom_api_base=str(
                     providers_data.get("custom_api_base", "")
                 ),
-                local_api_key=str(providers_data.get("local_api_key", "")),
+                local_api_key=local_api_key,
             ),
             detector=DetectorConfig(
                 mode=str(detector_data.get("mode", "auto")),
