@@ -385,10 +385,43 @@ class GradioStartupTests(unittest.TestCase):
                 self.assertEqual(posts, [])
                 run.click()
                 page.wait_for_function("document.querySelector('#report textarea')?.value.includes('cool × 2')")
+                config = Path(folder, "config.json5")
+                config.write_text(config.read_text().replace("strength:0.8", "strength:1"))
                 page.get_by_role("button", name="恢复配置文件设置").click()
-                page.wait_for_function("document.querySelector('#warmth-panel input[type=range]').value === '0.8'")
+                page.wait_for_function("document.querySelector('#warmth-panel input[type=range]').value === '1'")
                 page.locator("#warmth-status").get_by_text("未叠加", exact=True).wait_for()
                 np.testing.assert_allclose(mid_gray(), [128, 128, 128], atol=1)
+
+                # 数字框重输同一个值，预览和实际提交都应继续跟随 none。
+                number = panel.locator("#warmth-slider input[type=number]")
+                number.press("Control+a")
+                number.press("1")
+                number.press("Tab")
+                np.testing.assert_allclose(mid_gray(), [128, 128, 128], atol=1)
+
+                started, release = Event(), Event()
+
+                def slow_batch(*args, **kwargs):
+                    started.set()
+                    if not release.wait(10):
+                        raise TimeoutError("未释放测试批次")
+                    return correct_files(*args, **kwargs)
+
+                with patch("ui.app.correct_files", slow_batch):
+                    with page.expect_response("**/queue/join*", timeout=5000):
+                        run.click()
+                    try:
+                        self.assertTrue(started.wait(5))
+                        slider.press("End")
+                        page.get_by_text("自然暖调 × 2.00", exact=True).wait_for(timeout=5000)
+                    finally:
+                        release.set()
+                    page.wait_for_function("document.querySelector('#report textarea')?.value.includes('暖调 未叠加')")
+                # 上一批仍按原参数导出，最新编辑应保留到下一次提交。
+                self.assertEqual(slider.input_value(), "2")
+                self.assertEqual(page.locator("#warmth-status").inner_text(), "自然暖调 × 2.00")
+                run.click()
+                page.wait_for_function("document.querySelector('#report textarea')?.value.includes('natural × 2')")
             finally:
                 browser.close()
                 demo.close()

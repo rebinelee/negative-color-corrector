@@ -135,9 +135,10 @@ _LIVE_WARMTH = """
     };
     // 拖动时直接更新 SVG，不等 Gradio 回写。切风格和恢复配置时替换同一监听器。
     slider.oninput = event => {
-        const auto = toggle === inherit && preset === inherit;
-        const selected = auto ? (config.style === "none" ? "natural" : config.style) : style;
         const value = event.target.valueAsNumber;
+        // 数字框重输原值也会触发 input，此时 Gradio 不会触发 change 开启叠加。
+        const auto = toggle === inherit && preset === inherit && value !== Number(strength);
+        const selected = auto ? (config.style === "none" ? "natural" : config.style) : style;
         if (value >= 0 && value <= 2) render(selected, value);
     };
     render(style, Number(strength));
@@ -441,19 +442,22 @@ def build_demo():
                     outputs.insert(0, package_outputs(outputs, batch.debug_suffix))
                 except OSError:
                     status += "\nZIP 打包失败，请检查磁盘空间。仍可单独下载各文件。"
-            settings, configured_strength = _warmth_defaults()
             return (
                 results, original, corrected,
                 gr.Dropdown(choices=choices, value=0 if choices else None, visible=len(choices) > 1),
                 selector, targets, key,
                 gr.File(value=outputs or None, visible=bool(outputs), interactive=False),
-                status, "", _config_summary(), settings,
-                gr.skip() if data[strength_override] else configured_strength,
+                status, "", _config_summary(), _warmth_defaults()[0],
             )
 
         results = [pairs, before, after, selected, reference, point_targets, preview_key, downloads, report]
         demo.load(_config_summary, outputs=summary)
         demo.load(_warmth_defaults, outputs=[defaults, strength], show_progress="hidden")
+        # 批次完成时只刷新配置。以浏览器当前的覆盖值为准，保留等待期间的编辑。
+        defaults.change(None, inputs=[defaults, strength_override, strength], outputs=strength,
+                        js="""(settings, override, current) =>
+                            [override || !settings ? current : JSON.parse(settings).strength]""",
+                        queue=False, show_progress="hidden")
         # Gradio 4.22 的 Slider 在接收后端值后可能不触发 input。change 同时覆盖拖动和数字输入。
         strength.change(None, inputs=[strength, toggle, preset, defaults, strength_override],
                         outputs=[strength_override, toggle], queue=False, trigger_mode="always_last",
@@ -480,7 +484,7 @@ def build_demo():
         before.select(select_point, inputs=[point_targets, preview_key], outputs=point_outputs, js=_MARKER_CLICK,
                       concurrency_id="compare", trigger_mode="multiple", show_progress="hidden")
         run.click(submit, inputs={files, filename, bundle, *controls.values()},
-                  outputs=[*results, controls["api_key"], summary, defaults, strength], concurrency_id="compare")
+                  outputs=[*results, controls["api_key"], summary, defaults], concurrency_id="compare")
         for name in ("provider", "api_base", "default_base", "model"):
             controls[name].change(None, inputs=[], outputs=[controls["api_key"]],
                                   js="() => ['']", queue=False)
