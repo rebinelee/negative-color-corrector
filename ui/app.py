@@ -4,7 +4,7 @@ import json
 from html import escape
 from inspect import signature
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 from core import ConfigManager, PROVIDERS, get_warmth_presets
@@ -26,24 +26,73 @@ NUMBERS = {
     "timeout": ("请求超时 (秒)", int, 1, None),
 }
 
-_CSS = """
-.gradio-container { max-width: 1440px !important; }
-.masthead { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 20px; }
-.masthead { padding: 12px 0 2px; }
-.masthead h1 { margin: 0; font-size: 26px; letter-spacing: .04em; font-weight: 700; }
-.masthead span { color: var(--body-text-color-subdued); font-size: 14px; }
-.config-bar { padding: 12px 16px; border-radius: 10px; background: var(--block-background-fill);
-    border: 1px solid var(--border-color-primary); font-size: 14px; overflow-wrap: anywhere; }
-.config-bar summary { cursor: pointer; }
-.config-bar b { margin: 0 16px 0 4px; color: var(--color-accent); }
-.config-bar p { margin: 8px 0 0; line-height: 1.7; color: var(--body-text-color-subdued); }
-#workspace { gap: 20px; align-items: flex-start; }
-#reference-request { display: none !important; }
-#compare { gap: 12px; }
-#warmth-panel { padding: 12px; border: 1px solid var(--border-color-primary); border-radius: 10px; }
-#warmth-status { font-weight: 600; color: var(--color-accent); }
-#report textarea { line-height: 1.7; }
-footer { display: none !important; }
+_HEADER = """
+<header class="masthead">
+  <svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true">
+    <rect width="36" height="36" rx="4" fill="currentColor"/>
+    <path fill="var(--ncc-page)" d="M4 4H32V32H4Z"/>
+    <circle cx="18" cy="18" r="11" fill="currentColor"/>
+    <path fill="var(--ncc-page)" d="M18 7a11 11 0 0 1 0 22z"/>
+    <path fill="currentColor" d="M18 4H32V32H18V29a11 11 0 0 0 0-22z"/>
+  </svg>
+  <h1>底片校色</h1><span class="wordmark">NEGATIVE COLOR CORRECTOR</span>
+  <span class="formats">负片 / 正片 &nbsp; 8 / 16 BIT</span>
+  <svg class="wedge" viewBox="0 0 98 14" width="98" height="14" aria-hidden="true">
+    <path fill="#333" d="M0 0h12v14H0z"/><path fill="#505050" d="M14 0h12v14H14z"/>
+    <path fill="#707070" d="M28 0h12v14H28z"/><path fill="#909090" d="M42 0h12v14H42z"/>
+    <path fill="#aaa" d="M56 0h12v14H56z"/><path fill="#ccc" d="M70 0h12v14H70z"/>
+    <path fill="#eee" d="M84 0h12v14H84z"/>
+  </svg>
+  <div id="appearance" role="radiogroup" aria-label="界面明暗">
+    <label title="跟随系统">
+      <input type="radio" name="ncc-theme" aria-label="跟随系统" value="system" checked>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8m-4-3v3"/>
+      </svg><span>跟随系统</span>
+    </label>
+    <label title="浅色">
+      <input type="radio" name="ncc-theme" aria-label="浅色" value="light">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="12" cy="12" r="5"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/>
+      </svg><span>浅色</span>
+    </label>
+    <label title="深色">
+      <input type="radio" name="ncc-theme" aria-label="深色" value="dark">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M21 14A9.2 9.2 0 0 1 10 3 9.2 9.2 0 1 0 21 14Z"/>
+      </svg><span>深色</span>
+    </label>
+  </div>
+</header>
+"""
+
+# 在 Gradio 挂载前恢复浏览器偏好，避免首屏闪烁。跟随系统时由 CSS 响应系统变化。
+_THEME_HEAD = """
+<script>
+(() => {
+    try {
+        const mode = localStorage.getItem("ncc.theme");
+        if (mode === "light" || mode === "dark") document.documentElement.dataset.nccTheme = mode;
+    } catch { /* 禁用本地存储时仍可在当前页面切换。 */ }
+})();
+</script>
+"""
+
+_BIND_THEME = """
+() => {
+    const picker = document.getElementById("appearance");
+    const root = document.documentElement;
+    for (const radio of picker.querySelectorAll("input")) {
+        radio.checked = radio.value === (root.dataset.nccTheme || "system");
+    }
+    picker.onchange = event => {
+        const mode = event.target.value;
+        if (mode === "system") delete root.dataset.nccTheme;
+        else root.dataset.nccTheme = mode;
+        try { localStorage.setItem("ncc.theme", mode); } catch { /* 仅在当前页面生效。 */ }
+    };
+    return [];
+}
 """
 
 # 重选当前项只触发 click，Gradio 4 的 Radio.select 又会回送程序更新。
@@ -148,18 +197,22 @@ _LIVE_WARMTH = """
 
 
 def _appearance(gr):
-    theme = gr.themes.Soft(
-        primary_hue="teal", secondary_hue="slate", neutral_hue="slate",
-        font=["system-ui", "Microsoft YaHei", "sans-serif"],
+    theme = gr.themes.Base(
+        primary_hue="neutral", secondary_hue="neutral", neutral_hue="neutral",
+        font=["Segoe UI", "Microsoft YaHei UI", "PingFang SC", "sans-serif"],
+        font_mono=["Consolas", "monospace"],
     ).set(
-        background_fill_primary="*neutral_50", block_border_width="1px",
-        block_label_text_color="*primary_800", block_title_text_color="*primary_800",
-        body_text_color_subdued="*neutral_600", color_accent="*primary_700",
-        button_primary_background_fill="*primary_700",
-        button_primary_background_fill_hover="*primary_800",
-        checkbox_label_background_fill_selected="*primary_700",
+        body_background_fill="var(--ncc-page)", body_background_fill_dark="var(--ncc-page)",
+        body_text_color="var(--ncc-text)", body_text_color_dark="var(--ncc-text)",
+        block_border_width="1px", block_radius="5px", layout_gap="14px",
     )
-    return {"theme": theme, "css": _CSS}
+    assets = Path(__file__).parent
+    css = (assets / "darkroom.css").read_text(encoding="utf-8")
+    landscape = (assets / "landscape.svg").read_text(encoding="utf-8")
+    # 页面背景与浏览器控件也要随主题变化，调色板放在 Gradio 组件范围之外。
+    palette = (assets / "palette.css").read_text(encoding="utf-8")
+    return {"theme": theme, "css": css.replace("__LANDSCAPE__", quote(landscape)),
+            "head": f"<style>{palette}</style>{_THEME_HEAD}"}
 
 
 def _options(values: dict) -> PipelineOptions:
@@ -204,15 +257,11 @@ def _config_summary() -> str:
         detail = (f"预设 {cfg.warmth_style} × {cfg.warmth_strength:g}　·　最多迭代 {cfg.max_iterations} 次　·　"
                   f"偏色容忍度 {cfg.cast_threshold:g}　·　思考强度 {cfg.vlm_reasoning_effort}　·　"
                   f"模型请求超时 {cfg.vlm_timeout} 秒")
-        if cfg.debug.enabled:
-            summary += f"　/　Debug 开启 · 参考点 {cfg.debug.reference_weighting} · VLM 预览 {cfg.debug.vlm_preview}"
-            if cfg.debug.refine_points:
-                summary += " · 参考点局部优化（16 px + 原图复核）"
         if warning:
             summary += f"　{warning}"
     except (OSError, ValueError, TypeError) as exc:
         return f'<div class="config-bar"><b>请检查配置文件</b>{escape(str(exc))}</div>'
-    return (f'<details class="config-bar"><summary><b>配置文件</b>{escape(summary)}</summary>'
+    return (f'<details class="config-bar"><summary><b>配置文件</b><span>{escape(summary)}</span></summary>'
             f'<p>{escape(detail)}</p></details>')
 
 
@@ -242,12 +291,12 @@ def _controls(gr):
         controls[name] = gr.Textbox(label=label, placeholder=f"跟随配置 · {bounds}",
                                     min_width=130, max_lines=1, **kwargs)
 
-    with gr.Accordion("胶片与色阶", open=False):
+    with gr.Accordion("胶片与色阶", open=False, elem_id="levels"):
         with gr.Row():
             choice("film_type", "胶片类型", [("负片", "negative"), ("正片", "positive")])
             number("levels_percentile")
 
-    with gr.Accordion("偏色检测", open=False):
+    with gr.Accordion("偏色检测", open=False, elem_id="detection"):
         choice("detector_mode", "检测后端", [
             ("自动选择", "auto"), ("启发式算法", "heuristic"), ("视觉模型 API", "vlm_api"),
         ], info="先纠偏，再叠加暖调。迭代次数设为 0 可跳过纠偏。已配置密钥时，色罩分析仍会使用模型。")
@@ -255,7 +304,7 @@ def _controls(gr):
             number("max_iterations")
             number("cast_threshold")
 
-    with gr.Accordion("模型与服务", open=False):
+    with gr.Accordion("模型与服务", open=False, elem_id="service"):
         choice("provider", "服务商", [("自动选择", "auto")] +
                [(p.label, p.id) for p in PROVIDERS.values()])
         controls["model"] = gr.Textbox(label="模型名称", placeholder="跟随配置或所选服务的默认模型")
@@ -271,17 +320,6 @@ def _controls(gr):
         with gr.Row():
             choice("reasoning_effort", "思考强度", REASONING_EFFORT_CHOICES)
             number("timeout")
-    with gr.Accordion("Debug", open=False):
-        choice("debug_enabled", "Debug 总开关", [("开启", "on"), ("关闭", "off")],
-               info="开启后文件名标记配置，每张原图附带完整日志，包含模型回答。关闭后忽略所有调试选项。")
-        choice("vlm_preview", "VLM 选点预览", [
-            ("启发式初步校色", "heuristic"), ("仅反色", "invert"), ("原图（不反色）", "original"),
-        ], info="仅 Debug 开启时生效。只改变中性灰选点用的预览图。正片始终跳过反色。")
-        choice("refine_points", "参考点局部优化", [("开启", "on"), ("关闭", "off")],
-               info="仅 Debug 开启时生效。在初步校色预览上搜索 16 px，原图采样误差降低才移动。无需额外模型请求。")
-        choice("reference_weighting", "参考点合并方式", [
-            ("等权", "equal"), ("加权", "weighted"), ("同时导出两版", "both"),
-        ], info="仅 Debug 开启时生效，默认等权。导出两版时共用选点、色阶和偏色反馈。")
     return controls
 
 
@@ -293,37 +331,38 @@ def build_demo():
     style = {} if "css" in signature(gr.Blocks.launch).parameters else _appearance(gr)
     with gr.Blocks(title="底片校色", analytics_enabled=False, delete_cache=(3600, 86400),
                    **style) as demo:
-        gr.HTML(
-            '<header class="masthead"><h1>底片校色</h1>'
-            '<span>负片与正片扫描　/　8 位与 16 位输出</span></header>'
-        )
-        summary = gr.HTML()
+        gr.HTML(_HEADER, elem_id="branding")
+        summary = gr.HTML(elem_id="config")
         pairs = gr.State([])
         point_targets = gr.State({})
 
         with gr.Row(elem_id="workspace"):
-            with gr.Column(scale=3, min_width=320):
-                source_type = gr.Radio(
-                    [("选择图片", "multiple"), ("整个文件夹（含子目录）", "directory")],
-                    value="multiple", show_label=False, container=False,
-                )
-
-                def uploader(kind):
-                    return ScanFiles(
-                        label=f"上传原图 · 最多 {BATCH_LIMIT} 张", file_count=kind, type="filepath",
-                        file_types=sorted(IMAGE_EXTENSIONS) if kind == "multiple" else None,
-                        interactive=True, height=155, value=None,
+            with gr.Column(elem_id="sidebar", min_width=0):
+                with gr.Column(elem_id="import-panel", min_width=0):
+                    gr.HTML(f'<div class="section-title">导入原图<small>每批最多 {BATCH_LIMIT} 张</small></div>')
+                    source_type = gr.Radio(
+                        [("选择图片", "multiple"), ("文件夹（含子目录）", "directory")],
+                        value="multiple", show_label=False, container=False, elem_id="source-type",
                     )
 
-                files = uploader("multiple")
-                run = gr.Button("开始校色", variant="primary", size="lg")
-                gr.Markdown("**临时设置**　未填项跟随配置，修改不会写回文件。")
-                controls = _controls(gr)
-                with gr.Accordion("导出设置", open=False):
-                    filename = gr.Textbox(label="单张导出文件名", placeholder="留空沿用原名与格式")
-                    bundle = gr.Checkbox(label="批量处理时同时生成 ZIP")
-                reset = gr.Button("恢复配置文件设置", size="sm")
-            with gr.Column(scale=7, min_width=310):
+                    def uploader(kind):
+                        return ScanFiles(
+                            label=f"上传原图 · 最多 {BATCH_LIMIT} 张", file_count=kind, type="filepath",
+                            file_types=sorted(IMAGE_EXTENSIONS) if kind == "multiple" else None,
+                            interactive=True, height=138, value=None, show_label=False, elem_id="scans",
+                        )
+
+                    files = uploader("multiple")
+                    run = gr.Button("开始校色", variant="primary", size="lg", elem_id="run")
+                with gr.Column(elem_id="settings", min_width=0):
+                    gr.HTML('<div class="section-title">临时设置</div>'
+                            '<div class="hint">未填项跟随配置，修改不会写回文件。</div>')
+                    controls = _controls(gr)
+                    with gr.Accordion("导出设置", open=False, elem_id="export"):
+                        filename = gr.Textbox(label="单张导出文件名", placeholder="留空沿用原名与格式")
+                        bundle = gr.Checkbox(label="批量处理时同时生成 ZIP")
+                    reset = gr.Button("恢复配置文件设置", size="sm", elem_id="reset")
+            with gr.Column(elem_id="studio", min_width=0):
                 selected = gr.Dropdown(label="切换对比图片", choices=[], visible=False,
                                        interactive=True, filterable=False)
 
@@ -347,12 +386,12 @@ def build_demo():
                 with gr.Row(elem_id="compare"):
                     image_kwargs = ({"buttons": ["fullscreen"]} if "buttons" in signature(gr.Image).parameters
                                     else {"show_download_button": False, "show_share_button": False})
-                    before = gr.Image(label="原图预览", interactive=False, format="png",
-                                      height=360, min_width=270, **image_kwargs)
+                    before = gr.Image(label="原图预览", elem_id="original", interactive=False, format="png",
+                                      height="var(--frame-height, 360px)", min_width=0, **image_kwargs)
                     after = gr.Image(label="校色预览", elem_id="warmth-output", interactive=False, format="png",
-                                     height=360, min_width=270, **image_kwargs)
-                with gr.Column(elem_id="warmth-panel"):
-                    gr.HTML('<b>暖调实时预览</b>　<span id="warmth-status">未叠加</span>')
+                                     height="var(--frame-height, 360px)", min_width=0, **image_kwargs)
+                with gr.Column(elem_id="warmth-panel", min_width=0):
+                    gr.HTML('<div class="section-title">暖调实时预览<span id="warmth-status">未叠加</span></div>')
                     with gr.Row():
                         toggle = gr.Dropdown(
                             label="叠加暖调", choices=[("跟随配置", INHERIT), ("开启", "on"), ("关闭", "off")],
@@ -363,21 +402,22 @@ def build_demo():
                             value=INHERIT, filterable=False, interactive=True, min_width=145)
                         strength = gr.Slider(label="暖调强度", elem_id="warmth-slider", minimum=0, maximum=2, step=0.01,
                                              value=1, interactive=True, scale=2, min_width=220)
-                    gr.Markdown("预览沿用上次纠偏。再次点击「开始校色」更新下载和报告。"
-                                "选「无色偏」会在校色时跳过纠偏。")
+                    gr.HTML('<div class="hint">预览沿用上次纠偏。再次点击「开始校色」更新下载和报告。'
+                            '选「无色偏」会在校色时跳过纠偏。</div>')
                 # 滑块总有数值，只有手动调整才覆盖下一批的配置（包括显式的 0）。
                 strength_override = gr.Textbox(value="", visible=False)
                 controls.update(warmth_enabled=toggle, warmth_style=preset, warmth_strength=strength_override)
                 defaults = gr.Textbox(visible=False)
-                downloads = gr.File(label="下载上次校色结果与调试日志", file_count="multiple", height=160,
+                downloads = gr.File(label="下载校色结果", file_count="multiple", height=160,
                                     interactive=False, visible=False)
                 report = gr.Textbox(
-                    label="校色报告", lines=5, max_lines=14, interactive=False, elem_id="report",
+                    label="校色报告", lines=2, max_lines=14, interactive=False, elem_id="report",
                     placeholder="网页预览为 8 位。校色后可在此下载原分辨率文件。",
                 )
-        gr.Markdown(
-            "使用模型时，预览图会发送到所选服务。仅在本机运行本界面。　"
-            "[项目说明](https://github.com/rebinelee/negative-color-corrector)"
+        gr.HTML(
+            '<div class="footnote">本机运行　·　使用模型时，预览图会发送到所选服务。'
+            '<a target="_blank" rel="noopener noreferrer" href="https://github.com/rebinelee/negative-color-corrector">'
+            '项目说明 ↗</a></div>', elem_id="notice",
         )
 
         def show_files(paths):
@@ -470,6 +510,7 @@ def build_demo():
         live_inputs = [toggle, preset, strength, defaults]
         gr.on(triggers=[field.change for field in live_inputs], inputs=live_inputs, fn=None,
               js=_LIVE_WARMTH, queue=False, show_progress="hidden")
+        demo.load(None, js=_BIND_THEME, queue=False)
         demo.load(None, js=_TRACK_REFERENCE, queue=False)
         source_type.input(uploader, inputs=source_type, outputs=files, queue=False)
         # 所有更新预览的操作按序执行，避免选点渲染期间被换成另一批结果。
@@ -496,15 +537,20 @@ def build_demo():
     return demo
 
 
-def launch(server_name: str = "127.0.0.1", server_port: int = 7860):
-    """仅监听本地地址，关闭公开分享及浏览器运行记录。"""
+def launch_options(demo):
+    """各版本启动参数，浏览器测试与本机界面共用。"""
     import gradio as gr
 
-    demo = build_demo()
     kwargs = _appearance(gr) if "css" in signature(demo.launch).parameters else {}
     if "run_history" in signature(demo.launch).parameters:
         kwargs["run_history"] = False
-    demo.launch(server_name=server_name, server_port=server_port, share=False, **kwargs)
+    return kwargs
+
+
+def launch(server_name: str = "127.0.0.1", server_port: int = 7860):
+    """仅监听本地地址，关闭公开分享及浏览器运行记录。"""
+    demo = build_demo()
+    demo.launch(server_name=server_name, server_port=server_port, share=False, **launch_options(demo))
 
 
 if __name__ == "__main__":

@@ -401,18 +401,18 @@ CLI 和 Web UI 调用视觉模型定位中性灰、判断偏色时，均使用 `
 }
 ```
 
-CLI 用 `--debug` 开启、`--no-debug` 关闭。Web UI 的「Debug」面板可设置总开关、VLM 选点预览、参考点局部优化和合并方式。各项独立继承配置，临时修改只对本批次生效。单独设置调试选项不会开启 Debug。
+CLI 用 `--debug` 开启、`--no-debug` 关闭。Web UI 每批校色时读取配置文件的 `debug` 段，页面不显示调试设置。单独设置调试选项不会开启 Debug。
 
 #### VLM 选点预览
 
-开启 Debug 后，用 `--vlm-preview` 或 Web 的「VLM 选点预览」切换中性灰选点时发给模型的图像。例子中的 `-w none` 跳过最终偏色检测，方便单独比较选点效果。
+开启 Debug 后，用 `--vlm-preview` 或 `debug.vlm_preview` 切换中性灰选点时发给模型的图像。例子中的 `-w none` 跳过最终偏色检测，方便单独比较选点效果。
 
 ```bash
 python main.py IMG308.tif -w none --debug --vlm-preview invert
 python main.py IMG308.tif -w none --debug --vlm-preview original
 ```
 
-| CLI / `debug.vlm_preview` | Web UI | 负片预览 | 等权导出示例 |
+| CLI / `debug.vlm_preview` | 处理方式 | 负片预览 | 等权导出示例 |
 | --- | --- | --- | --- |
 | `heuristic`（默认） | 启发式初步校色 | 反色、通道补偿、智能色阶 | `IMG308_debug_equal.tif` |
 | `invert` | 仅反色 | 只反色，保留偏色 | `IMG308_debug_equal_invert.tif` |
@@ -424,7 +424,7 @@ python main.py IMG308.tif -w none --debug --vlm-preview original
 
 #### 参考点局部优化（16 px + 原图复核）
 
-开启 Debug 后，在 Web UI 的「参考点局部优化」选择「开启」，或使用以下命令。用 `--no-refine-points` 可临时关闭配置文件中的 `debug.refine_points`。
+开启 Debug 后，把 `debug.refine_points` 设为 `true`，或使用以下命令。用 `--no-refine-points` 可临时关闭配置文件中的 `debug.refine_points`。
 
 ```bash
 python main.py IMG308.tif -w none --debug --refine-points --reference-weighting both
@@ -475,7 +475,9 @@ python -m pip install -r tests/requirements-gradio-min.txt
 python -X utf8 -m unittest discover -s tests -p test_gradio_startup.py
 ```
 
-打开 [本机校色页面](http://127.0.0.1:7860)，选择图片或整个文件夹（含子目录），每批最多 40 张。点击「开始校色」后可切换图片对比原图和结果。「下载上次校色结果与调试日志」提供原分辨率文件。网页预览为 8 位，最长边 1600 像素。
+打开 [本机校色页面](http://127.0.0.1:7860)，选择图片或整个文件夹（含子目录），每批最多 40 张。点击「开始校色」后可切换图片对比原图和结果。「下载校色结果」提供原分辨率文件。网页预览为 8 位，最长边 1600 像素。
+
+右上角可以选择「跟随系统」「浅色」或「深色」。默认随系统实时切换，手动选择保存在当前浏览器中。切换外观不会重新加载图片或触发校色，对照区始终使用深灰背景。
 
 **暖调实时预览** 位于对比图下方。完成一次校色后，选择风格或拖动强度滑块（0–2，步长 0.01），右侧图像会立即更新。两项下拉框均为「跟随配置」时，拖动滑块会开启叠加，配置为 `none` 时使用自然暖调。强度调到 0 或关闭「叠加暖调」即可对照未叠加的效果。
 
