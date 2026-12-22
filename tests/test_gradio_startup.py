@@ -18,7 +18,7 @@ import numpy as np
 from PIL import Image
 
 from core.pipeline import PipelineOptions
-from ui.app import build_demo
+from ui.app import _config_summary, build_demo, launch_options
 from ui.processing import PointPreviews, PreviewPair, correct_files
 
 
@@ -43,28 +43,35 @@ class GradioStartupTests(unittest.TestCase):
             demo = build_demo()
             files = next(c for c in demo.blocks.values() if isinstance(c, gr.File) and c.interactive)
             controls = {getattr(c, "label", None): c for c in demo.blocks.values()}
+            for label in ("Debug", "Debug 总开关", "参考点合并方式", "参考点局部优化", "VLM 选点预览"):
+                self.assertNotIn(label, controls)
+            self.assertNotIn("Debug", _config_summary())
             run = next(c for c in demo.blocks.values() if isinstance(c, gr.Button) and c.value == "开始校色")
             deps = demo.config["dependencies"]
             event = next(i for i, d in enumerate(deps) if d["targets"] and d["targets"][0][0] == run._id)
 
             async def check():
                 state = SessionState(demo)
-                for bundle, override, preview, refine in (
-                    (True, None, None, None), (True, "weighted", "invert", "off"),
-                    (False, None, "original", None), (True, None, "original", "on"),
+                for bundle, weighting, preview, refine in (
+                    (True, "both", "heuristic", False), (True, "weighted", "invert", False),
+                    (False, "both", "original", False), (True, "both", "original", True),
                 ):
-                    with self.subTest(bundle=bundle, override=override, preview=preview, refine=refine):
-                        values = {files._id: payload, controls["批量处理时同时生成 ZIP"]._id: bundle,
-                                  controls["参考点合并方式"]._id: override,
-                                  controls["参考点局部优化"]._id: refine,
-                                  controls["VLM 选点预览"]._id: preview}
+                    with self.subTest(bundle=bundle, weighting=weighting, preview=preview, refine=refine):
+                        Path(folder, "config.json5").write_text(json.dumps({
+                            "detector": {"mode": "heuristic", "provider": "local"},
+                            "debug": {"enabled": True, "reference_weighting": weighting,
+                                      "vlm_preview": preview, "refine_points": refine},
+                        }))
+                        values = {files._id: payload, controls["批量处理时同时生成 ZIP"]._id: bundle}
                         inputs = [values.get(i) for i in deps[event]["inputs"]]
                         result = await demo.process_api(event, inputs, state=state)
                         data = result["data"]
                         self.assertIn("完成 0/2 张", data[8])
+                        self.assertNotIn("Debug 开启", data[8])
+                        self.assertNotIn("Debug", data[10])
                         paths = [Path(item["path"]) for item in data[7]["value"]]
-                        mode = (override or "both") + (f"_{preview}" if preview else "")
-                        if refine == "on":
+                        mode = weighting + (f"_{preview}" if preview != "heuristic" else "")
+                        if refine:
                             mode += "_refined"
                         names = [f"{stem}_debug_{mode}.log" for stem in ("a", "b")]
                         if bundle:
@@ -301,7 +308,7 @@ class GradioStartupTests(unittest.TestCase):
             browser = pw.chromium.launch(channel="chrome", headless=True)
             try:
                 _, url, _ = demo.launch(server_name="127.0.0.1", share=False,
-                                        prevent_thread_lock=True, quiet=True)
+                                        prevent_thread_lock=True, quiet=True, **launch_options(demo))
                 page = browser.new_page()
                 page.route("**/*", lambda route: route.continue_() if route.request.url.startswith(url)
                            else route.abort())
@@ -328,6 +335,48 @@ class GradioStartupTests(unittest.TestCase):
                 demo.close()
 
     @unittest.skipUnless(os.getenv("NCC_BROWSER_TESTS") == "1", "设 NCC_BROWSER_TESTS=1，需 Playwright 和 Chrome")
+    def test_theme_follows_system_and_remembers_manual_choice(self):
+        from playwright.sync_api import sync_playwright
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "GRADIO_ANALYTICS_ENABLED": "False", "GRADIO_TEMP_DIR": folder,
+            "NCC_CONFIG_PATH": str(Path(folder) / "config.json5"), "NO_PROXY": "localhost,127.0.0.1",
+        }), sync_playwright() as pw:
+            demo = build_demo()
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            try:
+                _, url, _ = demo.launch(server_name="127.0.0.1", share=False,
+                                        prevent_thread_lock=True, quiet=True, **launch_options(demo))
+                page = browser.new_page(color_scheme="light")
+                page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(url) else r.abort())
+                page.goto(url)
+                page.locator(".config-bar").wait_for()
+
+                def expect_scheme(scheme):
+                    page.wait_for_function(
+                        "color => getComputedStyle(document.body).backgroundColor === color",
+                        arg={"light": "rgb(239, 239, 239)", "dark": "rgb(18, 18, 18)"}[scheme],
+                        timeout=5000,
+                    )
+
+                expect_scheme("light")
+                page.emulate_media(color_scheme="dark")
+                expect_scheme("dark")
+                page.get_by_title("浅色", exact=True).click()
+                expect_scheme("light")
+                page.reload()
+                page.locator(".config-bar").wait_for()
+                expect_scheme("light")
+                self.assertTrue(page.get_by_role("radio", name="浅色").is_checked())
+                page.get_by_title("跟随系统", exact=True).click()
+                expect_scheme("dark")
+                page.emulate_media(color_scheme="light")
+                expect_scheme("light")
+            finally:
+                browser.close()
+                demo.close()
+
+    @unittest.skipUnless(os.getenv("NCC_BROWSER_TESTS") == "1", "设 NCC_BROWSER_TESTS=1，需 Playwright 和 Chrome")
     def test_live_warmth_while_dragging_and_after_export(self):
         from playwright.sync_api import sync_playwright
 
@@ -340,14 +389,15 @@ class GradioStartupTests(unittest.TestCase):
                 detector:{provider:'local',mode:'heuristic'}
             }""")
             source = Path(folder, "scan.png")
-            pixels = np.full((320, 480, 3), 128, np.uint8)
+            # 竖幅扫描图可复现窄屏纵向排列时图片撑高预览框的问题。
+            pixels = np.full((880, 420, 3), 128, np.uint8)
             pixels[:10], pixels[-10:] = 0, 255
             Image.fromarray(pixels).save(source)
             demo = build_demo()
             browser = pw.chromium.launch(channel="chrome", headless=True)
             try:
                 _, url, _ = demo.launch(server_name="127.0.0.1", share=False,
-                                        prevent_thread_lock=True, quiet=True)
+                                        prevent_thread_lock=True, quiet=True, **launch_options(demo))
                 page = browser.new_page(viewport={"width": 1440, "height": 990})
                 page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(url) else r.abort())
                 page.goto(url)
@@ -360,12 +410,21 @@ class GradioStartupTests(unittest.TestCase):
                     with Image.open(BytesIO(image.screenshot())) as shot:
                         return shot.getpixel((shot.width // 2, shot.height // 2))[:3]
 
+                def preview_box(selector):
+                    frame = page.locator(selector)
+                    box = frame.bounding_box()
+                    photo = frame.locator("img").first.bounding_box()
+                    self.assertGreaterEqual(photo["y"], box["y"])
+                    self.assertLessEqual(photo["y"] + photo["height"], box["y"] + box["height"])
+                    return box
+
                 page.wait_for_function("document.querySelector('#warmth-panel input[type=range]')?.value === '0.8'")
                 page.locator("input[type=file]").first.set_input_files(str(source))
                 page.wait_for_function("document.querySelector('#report textarea')?.value.includes('已选择')")
                 run.click()
                 image.wait_for()
-                page.wait_for_function("document.querySelector('#warmth-output img')?.naturalWidth === 480")
+                page.wait_for_function("document.querySelector('#warmth-output img')?.naturalWidth === 420")
+                self.assertLess(preview_box("#original")["x"], preview_box("#warmth-output")["x"])
                 self.assertIn("暖调 未叠加", page.locator("#report textarea").input_value())
                 self.assertIn("已跳过偏色检测", page.locator("#report textarea").input_value())
                 posts = []
@@ -381,6 +440,8 @@ class GradioStartupTests(unittest.TestCase):
                 panel.locator("input[role=combobox],input[role=listbox]").last.click()
                 page.get_by_role("option", name="冷调").click()
                 page.get_by_text("冷调 × 2.00", exact=True).wait_for()
+                np.testing.assert_allclose(mid_gray(), [128, 128, 133], atol=1)
+                page.get_by_title("深色", exact=True).click()
                 np.testing.assert_allclose(mid_gray(), [128, 128, 133], atol=1)
                 self.assertEqual(posts, [])
                 run.click()
@@ -422,6 +483,15 @@ class GradioStartupTests(unittest.TestCase):
                 self.assertEqual(page.locator("#warmth-status").inner_text(), "自然暖调 × 2.00")
                 run.click()
                 page.wait_for_function("document.querySelector('#report textarea')?.value.includes('natural × 2')")
+
+                # 窄屏下保留两张完整预览，切换布局不应丢失预览状态。
+                page.set_viewport_size({"width": 390, "height": 844})
+                original = preview_box("#original")
+                corrected = preview_box("#warmth-output")
+                self.assertLessEqual(original["y"] + original["height"], corrected["y"])
+                self.assertLessEqual(page.locator("#compare").bounding_box()["height"], page.viewport_size["height"])
+                self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
+                np.testing.assert_allclose(mid_gray(), [138, 133, 112], atol=1)
             finally:
                 browser.close()
                 demo.close()
@@ -440,7 +510,7 @@ class GradioStartupTests(unittest.TestCase):
                 self.assertIn("local", choices)
                 self.assertNotIn("ollama", choices)
                 _, url, _ = demo.launch(server_name="127.0.0.1", share=False,
-                                        prevent_thread_lock=True, quiet=True)
+                                        prevent_thread_lock=True, quiet=True, **launch_options(demo))
                 with build_opener(ProxyHandler({})).open(url, timeout=10) as response:
                     self.assertEqual(response.status, 200)
                     self.assertIn(b"gradio-app", response.read())

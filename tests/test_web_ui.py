@@ -352,7 +352,7 @@ class WebPipelineTests(unittest.TestCase):
         for value, suffix in [("on", "_refined"), ("off", "")]:
             pairs, report = self.web(debug_enabled="on", refine_points=value)
             self.assertEqual(Path(pairs[0].target).name, f"scan_debug_equal{suffix}.png")
-            self.assertEqual("参考点局部优化开启" in report, value == "on")
+            self.assertNotIn("参考点局部优化开启", report)
 
     def test_debug_batch_duplicate_names_and_archive(self):
         batch = BatchDownloads()
@@ -1054,7 +1054,7 @@ class WebPipelineTests(unittest.TestCase):
         with patch("core.mask_analyzer._request_vlm_json",
                    return_value={"regions": [{"center": [0.5, 0.5]}]}) as locate:
             pairs, report = self.web(vlm_preview=INHERIT)
-            self.assertIn("VLM 预览 original", report)
+            self.assertNotIn("VLM 预览 original", report)
             self.assertEqual([Path(p.target).name for p in pairs],
                              ["scan_debug_equal_original.png", "scan_debug_weighted_original.png"])
             self.assertTrue(Path(pairs[0].target).with_name("scan_debug_both_original.log").exists())

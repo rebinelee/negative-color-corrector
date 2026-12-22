@@ -1,0 +1,20 @@
+/* Follow the OS unless the user picked a fixed scheme. */
+:root {
+    color-scheme: light dark;
+    --ncc-page: light-dark(#efefef, #121212);
+    --ncc-text: light-dark(#222, #eee);
+    --ncc-title: light-dark(#111, #fafafa);
+    --ncc-panel: light-dark(#fff, #1c1c1c);
+    --ncc-line: light-dark(#d3d3d3, #383838);
+    --ncc-muted: light-dark(#606060, #aaa);
+    --ncc-secondary: light-dark(#484848, #bbb);
+    --ncc-field: light-dark(#fafafa, #141414);
+    --ncc-border: light-dark(#c5c5c5, #444);
+    --ncc-hover: light-dark(#eaeaea, #292929);
+    --ncc-active: light-dark(#fff, #383838);
+    --ncc-track: light-dark(#e4e4e4, #101010);
+    --ncc-action: light-dark(#222, #ececec);
+    --ncc-inverse: light-dark(#fff, #111);
+}
+:root[data-ncc-theme="light"] { color-scheme: light; }
+:root[data-ncc-theme="dark"] { color-scheme: dark; }

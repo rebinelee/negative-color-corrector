@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 138" fill="none">
+  <!-- A small two-tone plate for the empty light table. -->
+  <defs>
+    <pattern id="screen" width="3" height="3" patternUnits="userSpaceOnUse">
+      <path d="M0 1h3" stroke="#161616" stroke-width=".65"/>
+    </pattern>
+    <path id="pine" d="m0 0 3 8-1-1 3 6-2-1 4 6-3-1 4 7H-8l4-7-3 1 4-6-2 1 3-6-1 1Z"/>
+  </defs>
+  <path stroke="#999" d="M1 15V1h14m210 0h14v14m0 108v14h-14m-210 0H1v-14"/>
+  <path fill="#303030" d="M12 12h216v114H12z"/>
+  <circle cx="165" cy="47" r="21" fill="#ccc"/>
+  <path stroke="#666" d="M12 40h42m-16-4h46m-20 4h7m105-8h52m-32 4h16m-96 11h37m-21 4h7"/>
+  <path fill="#777" d="M12 65 40 51l12 6 18-7 38 19 14-11 7 2 5-3 13 6 8-2 14 4 13-9 8 2 24-13 14 6v44H12Z"/>
+  <path fill="#aaa" d="m12 73 15-7 8 2 12-8 7 1 7-9 5 2 22-23 4 4 4-1 17 20 6-2 12 11 6 1 15 12 22 10H12Z"/>
+  <path fill="#444" d="m12 76 25-5 17-10-3 6 9-6 1-9 3 7 6-4-3 9 14-21-1 7 8-19 1 14 7 6-2-9 5 5-3-13 17 20 6-2-2 5 11 9-4-7 13 5 15 12 20 10H12Z"/>
+  <path fill="#656565" d="M12 61 24 65l6-1 11 7 19 4 5-2 10 4 22 4 8-2 28 5 24-4 31-13 7 1 33-14v45H12Z"/>
+  <path fill="#989898" d="M12 87h216v39H12z"/>
+  <path fill="url(#screen)" d="M12 87h216v39H12z"/>
+  <path stroke="#ddd" d="M130 89h47m-30 3h36m-33 4h24m-17 3h14m-30 3h37m-19 4h12m-17 4h10m-85-16h42m-16 6h33m-15 7h16"/>
+  <g fill="#252525">
+    <path d="M12 72q40 10 91 15l-58 3-33 6Zm216-13-24 11-7-1-23 10-40 7 94 5Z"/>
+    <use href="#pine" transform="translate(210 53) scale(.8)"/>
+    <use href="#pine" transform="translate(220 41)"/>
+    <use href="#pine" transform="translate(200 62) scale(.5)"/>
+  </g>
+  <g fill="#141414">
+    <path d="M12 85 38 94l8-2 25 8 8-1 27 10 22 2 18 8 41-10 7 1 34-16v32H12Z"/>
+    <use href="#pine" transform="translate(25 46) scale(2)"/>
+    <use href="#pine" transform="translate(44 60) scale(1.6)"/>
+    <use href="#pine" transform="translate(60 78)"/>
+    <use href="#pine" transform="translate(69 71) scale(1.5)"/>
+    <use href="#pine" transform="translate(85 90) scale(.7)"/>
+    <use href="#pine" transform="translate(215 78)"/>
+    <use href="#pine" transform="translate(203 91) scale(.7)"/>
+  </g>
+</svg>
