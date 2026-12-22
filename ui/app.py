@@ -1,5 +1,6 @@
 """本地 Gradio 界面。网页只传显式覆盖项，校色配置和文件读写与 CLI 共用。"""
 
+import json
 from html import escape
 from inspect import signature
 from pathlib import Path
@@ -11,6 +12,7 @@ from core.cast_detector import REASONING_EFFORT_CHOICES
 from core.engine import MAX_FEEDBACK_ITERATIONS
 from core.image_io import BATCH_LIMIT, IMAGE_EXTENSIONS
 from core.pipeline import PipelineOptions, build_correction_config
+from core.warmth import WARMTH_PRESETS
 from ui.processing import BatchDownloads, PointPreviews, compare_previews, correct_files, package_outputs, preview
 
 
@@ -38,6 +40,8 @@ _CSS = """
 #workspace { gap: 20px; align-items: flex-start; }
 #reference-request { display: none !important; }
 #compare { gap: 12px; }
+#warmth-panel { padding: 12px; border: 1px solid var(--border-color-primary); border-radius: 10px; }
+#warmth-status { font-weight: 600; color: var(--color-accent); }
 #report textarea { line-height: 1.7; }
 footer { display: none !important; }
 """
@@ -71,6 +75,74 @@ _MARKER_CLICK = """
 (state, key) => {
     const root = document.getElementById("workspace");
     return [state, key + ":" + ++root.dataset.selectionSeq];
+}
+"""
+
+
+def _warmth_defaults():
+    """只传送风格参数，不把配置文件或模型设置传给客户端。"""
+    try:
+        cfg = ConfigManager().load().correction
+        enabled, style, strength = cfg.warmth_enabled, cfg.warmth_style, cfg.warmth_strength
+    except (OSError, ValueError, TypeError):
+        # 配置摘要显示错误，仍允许页面加载并重试。
+        enabled, style, strength = False, "natural", 1.0
+    return json.dumps(dict(enabled=enabled, style=style, strength=strength, offsets=WARMTH_PRESETS,
+                           labels={p["id"]: p["label"] for p in get_warmth_presets()})), strength
+
+
+# 对同一张未叠加风格的缩图应用 sRGB 通道增益。切图和切参考点自动沿用当前滤镜。
+_LIVE_WARMTH = """
+(toggle, preset, strength, settings) => {
+    if (!settings) return [];
+    const config = JSON.parse(settings);
+    const inherit = "__config__";
+    let style = preset === inherit ? config.style : preset;
+    if (preset === inherit && toggle === "on" && style === "none") style = "natural";
+    const enabled = toggle === "on" || (toggle === inherit &&
+                    (preset !== inherit || config.enabled));
+    if (!enabled) style = "none";
+
+    const output = document.getElementById("warmth-output");
+    const status = document.getElementById("warmth-status");
+    if (!output || !status) return [];
+    let filter = document.getElementById("ncc-warmth-rgb");
+    if (!filter) {
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.setAttribute("width", "0");
+        svg.setAttribute("height", "0");
+        svg.style.position = "absolute";
+        svg.innerHTML = '<style>#warmth-output img { filter: var(--ncc-warmth, none); }</style>' +
+            '<defs><filter id="ncc-warmth-rgb" color-interpolation-filters="sRGB">' +
+            '<feComponentTransfer><feFuncR type="linear"/><feFuncG type="linear"/>' +
+            '<feFuncB type="linear"/></feComponentTransfer></filter></defs>';
+        document.body.appendChild(svg);
+        filter = svg.querySelector("filter");
+    }
+    const slider = document.getElementById("warmth-slider");
+    const channels = filter.firstElementChild.children;
+    const render = (name, amount) => {
+        if (!amount) name = "none";
+        const key = name === "none" ? name : name + ":" + amount;
+        if (output.dataset.warmth === key) return;
+        output.dataset.warmth = key;
+        const offsets = config.offsets[name];
+        for (let i = 0; i < 3; i++) {
+            channels[i].setAttribute("slope", 1 + offsets[i] * amount);
+        }
+        output.style.setProperty("--ncc-warmth", name === "none" ? "none" : "url(#ncc-warmth-rgb)");
+        status.textContent = name === "none" ? "未叠加" : config.labels[name] + " × " + amount.toFixed(2);
+    };
+    // 拖动时直接更新 SVG，不等 Gradio 回写。切风格和恢复配置时替换同一监听器。
+    slider.oninput = event => {
+        const value = event.target.valueAsNumber;
+        // 数字框重输原值也会触发 input，此时 Gradio 不会触发 change 开启叠加。
+        const auto = toggle === inherit && preset === inherit && value !== Number(strength);
+        const selected = auto ? (config.style === "none" ? "natural" : config.style) : style;
+        if (value >= 0 && value <= 2) render(selected, value);
+    };
+    render(style, Number(strength));
+    return [];
 }
 """
 
@@ -122,13 +194,14 @@ def _config_summary() -> str:
     try:
         cfg, warning = build_correction_config(ConfigManager(), PipelineOptions())
         film = "负片" if cfg.film_type == "negative" else "正片"
-        warmth = f"{cfg.warmth_style} × {cfg.warmth_strength:g}" if cfg.warmth_enabled else "关闭"
+        style = cfg.effective_warmth_style
+        warmth = f"{style} × {cfg.warmth_strength:g}" if style != "none" else "未叠加"
         destination = "本地算法"
         if cfg.vlm_api_key or cfg.vlm_allow_keyless:
             destination = f"{urlsplit(cfg.vlm_api_base).netloc} · {cfg.vlm_model}"
         summary = (f"{film}　/　色阶 {cfg.levels_percentile:g}%　/　暖调 {warmth}　/　"
-                   f"检测 {cfg.detector_mode}　/　{destination}")
-        detail = (f"风格 {cfg.warmth_style}　·　最多迭代 {cfg.max_iterations} 次　·　"
+                   f"检测后端 {cfg.detector_mode}　/　{destination}")
+        detail = (f"预设 {cfg.warmth_style} × {cfg.warmth_strength:g}　·　最多迭代 {cfg.max_iterations} 次　·　"
                   f"偏色容忍度 {cfg.cast_threshold:g}　·　思考强度 {cfg.vlm_reasoning_effort}　·　"
                   f"模型请求超时 {cfg.vlm_timeout} 秒")
         if cfg.debug.enabled:
@@ -163,26 +236,21 @@ def _controls(gr):
             value=INHERIT, filterable=False, min_width=130, **kwargs,
         )
 
-    def number(name):
+    def number(name, **kwargs):
         label, _, low, high = NUMBERS[name]
         bounds = f"{low}–{high}" if high is not None else f"≥ {low}"
         controls[name] = gr.Textbox(label=label, placeholder=f"跟随配置 · {bounds}",
-                                    min_width=130, max_lines=1)
+                                    min_width=130, max_lines=1, **kwargs)
 
     with gr.Accordion("胶片与色阶", open=False):
         with gr.Row():
             choice("film_type", "胶片类型", [("负片", "negative"), ("正片", "positive")])
             number("levels_percentile")
-        with gr.Row():
-            choice("warmth_enabled", "叠加暖调", [("开启", "on"), ("关闭", "off")])
-            number("warmth_strength")
-        choice("warmth_style", "暖调风格", [(p["label"], p["id"]) for p in get_warmth_presets()],
-               info="选「无色偏」会跳过最终偏色检测。关闭暖调只影响风格叠加。")
 
     with gr.Accordion("偏色检测", open=False):
         choice("detector_mode", "检测后端", [
             ("自动选择", "auto"), ("启发式算法", "heuristic"), ("视觉模型 API", "vlm_api"),
-        ], info="此项控制最终检测。已配置密钥时，色罩分析仍会使用模型。")
+        ], info="先纠偏，再叠加暖调。迭代次数设为 0 可跳过纠偏。已配置密钥时，色罩分析仍会使用模型。")
         with gr.Row():
             number("max_iterations")
             number("cast_threshold")
@@ -281,9 +349,27 @@ def build_demo():
                                     else {"show_download_button": False, "show_share_button": False})
                     before = gr.Image(label="原图预览", interactive=False, format="png",
                                       height=360, min_width=270, **image_kwargs)
-                    after = gr.Image(label="校色预览", interactive=False, format="png",
+                    after = gr.Image(label="校色预览", elem_id="warmth-output", interactive=False, format="png",
                                      height=360, min_width=270, **image_kwargs)
-                downloads = gr.File(label="下载原位深结果与调试日志", file_count="multiple", height=160,
+                with gr.Column(elem_id="warmth-panel"):
+                    gr.HTML('<b>暖调实时预览</b>　<span id="warmth-status">未叠加</span>')
+                    with gr.Row():
+                        toggle = gr.Dropdown(
+                            label="叠加暖调", choices=[("跟随配置", INHERIT), ("开启", "on"), ("关闭", "off")],
+                            value=INHERIT, filterable=False, interactive=True, min_width=120)
+                        preset = gr.Dropdown(
+                            label="暖调风格", choices=[("跟随配置", INHERIT)] +
+                            [(p["label"], p["id"]) for p in get_warmth_presets()],
+                            value=INHERIT, filterable=False, interactive=True, min_width=145)
+                        strength = gr.Slider(label="暖调强度", elem_id="warmth-slider", minimum=0, maximum=2, step=0.01,
+                                             value=1, interactive=True, scale=2, min_width=220)
+                    gr.Markdown("预览沿用上次纠偏。再次点击「开始校色」更新下载和报告。"
+                                "选「无色偏」会在校色时跳过纠偏。")
+                # 滑块总有数值，只有手动调整才覆盖下一批的配置（包括显式的 0）。
+                strength_override = gr.Textbox(value="", visible=False)
+                controls.update(warmth_enabled=toggle, warmth_style=preset, warmth_strength=strength_override)
+                defaults = gr.Textbox(visible=False)
+                downloads = gr.File(label="下载上次校色结果与调试日志", file_count="multiple", height=160,
                                     interactive=False, visible=False)
                 report = gr.Textbox(
                     label="校色报告", lines=5, max_lines=14, interactive=False, elem_id="report",
@@ -341,7 +427,7 @@ def build_demo():
                 options = _options({name: data[field] for name, field in controls.items()})
                 results, status = correct_files(
                     _images(data[files]), options, downloads.GRADIO_CACHE, data[filename], progress,
-                    downloads=batch,
+                    downloads=batch, live_warmth=True,
                 )
             except (OSError, ValueError) as exc:
                 results, status = [], f"无法开始校色。{exc}"
@@ -361,11 +447,29 @@ def build_demo():
                 gr.Dropdown(choices=choices, value=0 if choices else None, visible=len(choices) > 1),
                 selector, targets, key,
                 gr.File(value=outputs or None, visible=bool(outputs), interactive=False),
-                status, "", _config_summary(),
+                status, "", _config_summary(), _warmth_defaults()[0],
             )
 
         results = [pairs, before, after, selected, reference, point_targets, preview_key, downloads, report]
         demo.load(_config_summary, outputs=summary)
+        demo.load(_warmth_defaults, outputs=[defaults, strength], show_progress="hidden")
+        # 批次完成时只刷新配置。以浏览器当前的覆盖值为准，保留等待期间的编辑。
+        defaults.change(None, inputs=[defaults, strength_override, strength], outputs=strength,
+                        js="""(settings, override, current) =>
+                            [override || !settings ? current : JSON.parse(settings).strength]""",
+                        queue=False, show_progress="hidden")
+        # Gradio 4.22 的 Slider 在接收后端值后可能不触发 input。change 同时覆盖拖动和数字输入。
+        strength.change(None, inputs=[strength, toggle, preset, defaults, strength_override],
+                        outputs=[strength_override, toggle], queue=False, trigger_mode="always_last",
+                        js="""(value, toggle, preset, settings, previous) => {
+                            if (!settings || value == null || (!previous && Number(value) === JSON.parse(settings).strength))
+                                return ["", toggle];
+                            const auto = toggle === "__config__" && preset === "__config__";
+                            return [String(value), auto ? "on" : toggle];
+                        }""")
+        live_inputs = [toggle, preset, strength, defaults]
+        gr.on(triggers=[field.change for field in live_inputs], inputs=live_inputs, fn=None,
+              js=_LIVE_WARMTH, queue=False, show_progress="hidden")
         demo.load(None, js=_TRACK_REFERENCE, queue=False)
         source_type.input(uploader, inputs=source_type, outputs=files, queue=False)
         # 所有更新预览的操作按序执行，避免选点渲染期间被换成另一批结果。
@@ -380,13 +484,14 @@ def build_demo():
         before.select(select_point, inputs=[point_targets, preview_key], outputs=point_outputs, js=_MARKER_CLICK,
                       concurrency_id="compare", trigger_mode="multiple", show_progress="hidden")
         run.click(submit, inputs={files, filename, bundle, *controls.values()},
-                  outputs=[*results, controls["api_key"], summary], concurrency_id="compare")
+                  outputs=[*results, controls["api_key"], summary, defaults], concurrency_id="compare")
         for name in ("provider", "api_base", "default_base", "model"):
             controls[name].change(None, inputs=[], outputs=[controls["api_key"]],
                                   js="() => ['']", queue=False)
         reset.click(
-            lambda: [*(field.value for field in controls.values()), "", False, _config_summary()],
-            outputs=[*controls.values(), filename, bundle, summary], queue=False,
+            lambda: [*(field.value for field in controls.values()), "", False, _config_summary(),
+                     *_warmth_defaults()],
+            outputs=[*controls.values(), filename, bundle, summary, defaults, strength], queue=False,
         )
     return demo
 

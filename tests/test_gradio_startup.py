@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 from importlib.util import find_spec
+from io import BytesIO
 from itertools import count
 from pathlib import Path
 from threading import Event
@@ -323,6 +324,105 @@ class GradioStartupTests(unittest.TestCase):
                     self.assertEqual(history, [0, 1, 0])
             finally:
                 release.set()
+                browser.close()
+                demo.close()
+
+    @unittest.skipUnless(os.getenv("NCC_BROWSER_TESTS") == "1", "设 NCC_BROWSER_TESTS=1，需 Playwright 和 Chrome")
+    def test_live_warmth_while_dragging_and_after_export(self):
+        from playwright.sync_api import sync_playwright
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "GRADIO_ANALYTICS_ENABLED": "False", "GRADIO_TEMP_DIR": folder,
+            "NCC_CONFIG_PATH": str(Path(folder) / "config.json5"), "NO_PROXY": "localhost,127.0.0.1",
+        }), sync_playwright() as pw:
+            Path(folder, "config.json5").write_text("""{
+                correction:{film_type:'positive',warmth_style:'none',warmth_strength:0.8},
+                detector:{provider:'local',mode:'heuristic'}
+            }""")
+            source = Path(folder, "scan.png")
+            pixels = np.full((320, 480, 3), 128, np.uint8)
+            pixels[:10], pixels[-10:] = 0, 255
+            Image.fromarray(pixels).save(source)
+            demo = build_demo()
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            try:
+                _, url, _ = demo.launch(server_name="127.0.0.1", share=False,
+                                        prevent_thread_lock=True, quiet=True)
+                page = browser.new_page(viewport={"width": 1440, "height": 990})
+                page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(url) else r.abort())
+                page.goto(url)
+                panel = page.locator("#warmth-panel")
+                slider = panel.locator("input[type=range]")
+                image = page.locator("#warmth-output img").first
+                run = page.get_by_role("button", name="开始校色")
+
+                def mid_gray():
+                    with Image.open(BytesIO(image.screenshot())) as shot:
+                        return shot.getpixel((shot.width // 2, shot.height // 2))[:3]
+
+                page.wait_for_function("document.querySelector('#warmth-panel input[type=range]')?.value === '0.8'")
+                page.locator("input[type=file]").first.set_input_files(str(source))
+                page.wait_for_function("document.querySelector('#report textarea')?.value.includes('已选择')")
+                run.click()
+                image.wait_for()
+                page.wait_for_function("document.querySelector('#warmth-output img')?.naturalWidth === 480")
+                self.assertIn("暖调 未叠加", page.locator("#report textarea").input_value())
+                self.assertIn("已跳过偏色检测", page.locator("#report textarea").input_value())
+                posts = []
+                page.on("request", lambda r: posts.append(r.url) if r.method == "POST" else None)
+                box = slider.bounding_box()
+                y = box["y"] + box["height"] / 2
+                page.mouse.move(box["x"] + box["width"] * 0.4, y)
+                page.mouse.down()
+                page.mouse.move(box["x"] + box["width"], y, steps=10)
+                page.get_by_text("自然暖调 × 2.00", exact=True).wait_for()
+                np.testing.assert_allclose(mid_gray(), [138, 133, 112], atol=1)
+                page.mouse.up()
+                panel.locator("input[role=combobox],input[role=listbox]").last.click()
+                page.get_by_role("option", name="冷调").click()
+                page.get_by_text("冷调 × 2.00", exact=True).wait_for()
+                np.testing.assert_allclose(mid_gray(), [128, 128, 133], atol=1)
+                self.assertEqual(posts, [])
+                run.click()
+                page.wait_for_function("document.querySelector('#report textarea')?.value.includes('cool × 2')")
+                config = Path(folder, "config.json5")
+                config.write_text(config.read_text().replace("strength:0.8", "strength:1"))
+                page.get_by_role("button", name="恢复配置文件设置").click()
+                page.wait_for_function("document.querySelector('#warmth-panel input[type=range]').value === '1'")
+                page.locator("#warmth-status").get_by_text("未叠加", exact=True).wait_for()
+                np.testing.assert_allclose(mid_gray(), [128, 128, 128], atol=1)
+
+                # 数字框重输同一个值，预览和实际提交都应继续跟随 none。
+                number = panel.locator("#warmth-slider input[type=number]")
+                number.press("Control+a")
+                number.press("1")
+                number.press("Tab")
+                np.testing.assert_allclose(mid_gray(), [128, 128, 128], atol=1)
+
+                started, release = Event(), Event()
+
+                def slow_batch(*args, **kwargs):
+                    started.set()
+                    if not release.wait(10):
+                        raise TimeoutError("未释放测试批次")
+                    return correct_files(*args, **kwargs)
+
+                with patch("ui.app.correct_files", slow_batch):
+                    with page.expect_response("**/queue/join*", timeout=5000):
+                        run.click()
+                    try:
+                        self.assertTrue(started.wait(5))
+                        slider.press("End")
+                        page.get_by_text("自然暖调 × 2.00", exact=True).wait_for(timeout=5000)
+                    finally:
+                        release.set()
+                    page.wait_for_function("document.querySelector('#report textarea')?.value.includes('暖调 未叠加')")
+                # 上一批仍按原参数导出，最新编辑应保留到下一次提交。
+                self.assertEqual(slider.input_value(), "2")
+                self.assertEqual(page.locator("#warmth-status").inner_text(), "自然暖调 × 2.00")
+                run.click()
+                page.wait_for_function("document.querySelector('#report textarea')?.value.includes('natural × 2')")
+            finally:
                 browser.close()
                 demo.close()
 

@@ -117,11 +117,21 @@ def build_correction_config(
 ) -> tuple[CorrectionConfig, str]:
     """加载配置，绑定服务与密钥。可选 VLM 不可用时保留本地校色并返回提示。"""
     cfg_mgr.init_default_config()
-    cfg = cfg_mgr.load()
+    warmth = {name: value for name, value in vars(options).items()
+              if name.startswith("warmth_") and value is not None}
+    # 显式选择风格时同时决定开关，手动关闭优先。
+    if options.warmth_style is not None:
+        warmth["warmth_enabled"] = options.warmth_style != "none" and warmth.get("warmth_enabled", True)
+    cfg = cfg_mgr.load(correction_overrides=warmth)
     correction, detector = cfg.correction, cfg.detector
 
     def use(value, configured):
         return configured if value is None else value
+
+    warmth_style = correction.warmth_style
+    if options.warmth_style is None and options.warmth_enabled is True and warmth_style == "none":
+        # 配置中的 none 没有可开启的风格，显式开启时使用默认自然暖调。
+        warmth_style = CorrectionConfig.warmth_style
 
     mode = use(options.detector_mode, detector.mode)
     timeout = use(options.timeout, detector.timeout)
@@ -153,9 +163,9 @@ def build_correction_config(
     return CorrectionConfig(
         debug=debug,
         film_type=use(options.film_type, correction.film_type),
-        warmth_style=use(options.warmth_style, correction.warmth_style),
-        warmth_enabled=use(options.warmth_enabled, correction.warmth_enabled),
-        warmth_strength=use(options.warmth_strength, correction.warmth_strength),
+        warmth_style=warmth_style,
+        warmth_enabled=correction.warmth_enabled,
+        warmth_strength=correction.warmth_strength,
         levels_percentile=use(options.levels_percentile, correction.levels_percentile),
         detector_mode=mode,
         max_iterations=use(options.max_iterations, detector.max_iterations),

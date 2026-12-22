@@ -1,5 +1,7 @@
+import json
 import os
 import unittest
+from dataclasses import asdict
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +12,7 @@ from PIL import Image
 from core.cast_detector import _call_vlm_api
 from core.config_manager import AppConfig
 from core.model_provider import (
-    APIConfig, PROVIDERS, fetch_available_models, get_suitable_cast_models, provider_for_base,
+    APIConfig, PROVIDERS, build_vlm_config, fetch_available_models, get_suitable_cast_models, provider_for_base,
 )
 from core.pipeline import PipelineOptions, resolve_vlm
 from main import main
@@ -25,6 +27,13 @@ class ProviderRoutingTests(unittest.TestCase):
 
     def resolve(self):
         return resolve_vlm(self.args, self.cfg, self.manager)
+
+    def test_legacy_custom_config_keeps_default_model_id(self):
+        data = {"provider_id": "custom", "base_url": "https://proxy.example/v1"}
+        cfg = build_vlm_config(APIConfig.from_dict(data))
+        self.assertEqual(cfg["vlm_model"], "openai/gpt-4o-mini")
+        self.assertEqual(cfg["vlm_api_base"], data["base_url"])
+        self.assertEqual(APIConfig.from_dict(dict(data, model="vision")).model, "vision")
 
     def test_auto_uses_only_model_provider_key(self):
         for model, provider in [
@@ -211,10 +220,11 @@ class ProviderRoutingTests(unittest.TestCase):
         source = Path(folder) / "input.jpg"
         output = Path(folder) / "output.jpg"
         Image.new("RGB", (64, 64), (90, 100, 110)).save(source)
-        self.manager.load.return_value = self.cfg
+        config = Path(folder) / "config.json5"
+        config.write_text(json.dumps(asdict(self.cfg)), encoding="utf-8")
         argv = ["main.py", str(source), "-o", str(output), *args]
-        with patch.dict(os.environ, NCC_CACHE_DIR=folder), \
-                patch("core.ConfigManager", return_value=self.manager), \
+        with patch.dict(os.environ, NCC_CACHE_DIR=folder, NCC_CONFIG_PATH=str(config)), \
+                patch("core.ConfigManager.get_api_key", self.manager.get_api_key), \
                 patch("sys.argv", argv), patch("sys.stdout", new_callable=StringIO) as stdout, \
                 patch("sys.stderr", new_callable=StringIO) as stderr:
             main()

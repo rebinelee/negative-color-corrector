@@ -50,7 +50,13 @@ def main():
                         help="胶片类型: negative(负片) / positive(正片)")
     parser.add_argument("-w", "--warmth", default=None,
                         choices=["none", "natural", "kodak_gold", "fuji_superia", "cool"],
-                        help="暖调风格 (none=无色偏；是否应用暖调由配置控制)")
+                        help="选择风格会在本次纠偏后叠加，none 跳过风格和最终偏色检测")
+    warmth_switch = parser.add_mutually_exclusive_group()
+    warmth_switch.add_argument("--enable-warmth", dest="warmth_enabled", action="store_true",
+                               help="开启风格叠加，配置为 none 时默认用 natural")
+    warmth_switch.add_argument("--disable-warmth", dest="warmth_enabled", action="store_false",
+                               help="仅关闭风格叠加，优先于所选风格")
+    parser.set_defaults(warmth_enabled=None)
     parser.add_argument("-s", "--strength", type=float, default=None,
                         help="暖调强度 0.0~2.0")
     parser.add_argument("-d", "--detector", default=None,
@@ -75,7 +81,7 @@ def main():
     parser.add_argument("--percentile", type=float, default=None,
                         help="色阶裁剪百分位")
     parser.add_argument("--max-iter", type=int, default=None,
-                        help="AI 反馈最大迭代次数")
+                        help="偏色检测最多 10 次，0 跳过检测并保留所选风格")
     parser.add_argument("--threshold", type=float, default=None,
                         help="偏色容忍度")
     parser.add_argument("--debug", action=argparse.BooleanOptionalAction, default=None,
@@ -95,6 +101,8 @@ def main():
                         help="递归处理输入文件夹中的子文件夹")
 
     args = parser.parse_args()
+    if args.strength is not None and not 0 <= args.strength <= 2:
+        parser.error("-s/--strength 暖调强度必须是 0 到 2 之间的有限数值")
 
     # ── GUI 模式 ──
     if args.gui or args.no_cli:
@@ -166,6 +174,7 @@ def _run_cli(args) -> int:
     options = PipelineOptions(
         film_type=args.film_type,
         warmth_style=args.warmth,
+        warmth_enabled=args.warmth_enabled,
         warmth_strength=args.strength,
         levels_percentile=args.percentile,
         detector_mode=args.detector,
@@ -227,15 +236,19 @@ def _run_cli(args) -> int:
                         mask = result.mask_info
                         print(f"     色罩分析: {mask.method} "
                               f"(scale R={mask.scale_r:.3f}, G={mask.scale_g:.3f}, B={mask.scale_b:.3f})")
-                        print(f"     暖调: {result.warm_style}")
                     if result.cast_source == "shared_equal":
                         print("[NCC] 加权版沿用等权版的偏色反馈，未独立检测。")
                     elif not is_batch and result.iterations and result.final_cast is not None:
                         print(f"     偏色检测迭代: {result.iterations} 次")
-                        print(f"     最终偏色: {result.final_cast.cast_type} "
+                        print(f"     最终偏色检测（叠加风格前）: {result.final_cast.cast_type} "
                               f"(severity={result.final_cast.severity:.3f})")
                     elif not is_batch:
                         print("     已跳过偏色检测。")
+                    if not is_batch:
+                        warmth = result.warm_style
+                        if warmth != "none":
+                            warmth += f" × {config.warmth_strength:g}"
+                        print(f"     暖调: {warmth}")
                     print(f"[NCC] 已保存: {targets[mode]}")
                     del result
 

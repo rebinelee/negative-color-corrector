@@ -134,7 +134,8 @@ class APIConfig:
     def __post_init__(self):
         self.provider_id = canonical_provider(self.provider_id)
         if not self.model and self.provider_id in PROVIDERS:
-            self.model = PROVIDERS[self.provider_id].default_model
+            # 旧版 custom 配置可能省略 model，沿用原来的默认模型 ID。
+            self.model = PROVIDERS[self.provider_id].default_model or PROVIDERS["openrouter"].default_model
 
     def to_dict(self) -> dict:
         return {

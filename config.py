@@ -22,9 +22,9 @@ ONNX_MODEL_PATH = "models/cast_detector.onnx"
 
 # ─── 校色默认参数 ───
 FILM_TYPE = "negative"        # "negative" | "positive"
-WARMTH_STYLE = "natural"      # "natural" | "kodak_gold" | "fuji_superia"
+WARMTH_STYLE = "natural"      # "none" | "natural" | "kodak_gold" | "fuji_superia" | "cool"
 WARMTH_STRENGTH = 1.0         # 0.0 ~ 2.0
-WARMTH_ENABLED = False        # 暖调功能暂时禁用
+WARMTH_ENABLED = False        # 默认关闭，显式指定风格可临时开启
 LEVELS_PERCENTILE = 0.2       # 色阶裁剪百分位
 MAX_FEEDBACK_ITERATIONS = 10  # AI 反馈最大迭代次数
 CAST_THRESHOLD = 0.15         # 偏色容忍度
