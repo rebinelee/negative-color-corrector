@@ -144,7 +144,7 @@ def debug_session(source, targets, config, warning, *, entry):
                 "film_type", "levels_percentile", "warmth_enabled",
                 "warmth_style", "warmth_strength", "detector_mode", "cast_threshold",
                 "max_iterations", "vlm_model", "vlm_reasoning_effort", "vlm_timeout",
-                "vlm_allow_keyless",
+                "vlm_allow_keyless", "review_points",
             )}
             settings["debug"] = asdict(config.debug)
             settings["vlm_host"] = urlsplit(config.vlm_api_base).hostname

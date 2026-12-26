@@ -1,5 +1,6 @@
 """从网页覆盖项验证暖调的预览、导出和检测报告。"""
 
+import json
 import os
 import tempfile
 import unittest
@@ -12,7 +13,7 @@ from PIL import Image
 
 from core import CastResult, MaskResult
 from core.image_io import read_rgb
-from ui.app import INHERIT, _compare, _config_summary, _options
+from ui.app import INHERIT, _compare, _config_summary, _options, _warmth_defaults
 from ui.processing import correct_files
 
 
@@ -51,6 +52,29 @@ class WebWarmthTests(unittest.TestCase):
                 np.testing.assert_array_equal(pixels[0, 100], [104, 102, 94] if applied else [100] * 3)
                 np.testing.assert_array_equal(_compare(pairs, 0)[1], pixels)
         self.assertIn("暖调 未叠加", _config_summary())
+
+    def test_overriding_invalid_review_setting_preserves_live_warmth_and_export(self):
+        path = self.root / "config.json5"
+        path.write_text("""{
+            correction: {film_type: "positive", levels_percentile: 0,
+                         warmth_enabled: true, warmth_style: "cool", warmth_strength: 0.75},
+            detector: {mode: "heuristic", provider: "local", review_points: "false"},
+        }""", encoding="utf-8")
+        saved = path.read_bytes()
+        self.assertIn("detector.review_points", _config_summary())
+        initial = _warmth_defaults()
+        pairs, report = correct_files([self.source], _options({"review_points": "off"}),
+                                      self.root, live_warmth=True)
+        self.assertEqual(len(pairs), 1, report)
+        self.assertIn("暖调 cool × 0.75", report)
+        self.assertEqual(_warmth_defaults(), initial)
+        settings, slider = initial
+        defaults = json.loads(settings)
+        self.assertTrue(defaults["enabled"])
+        self.assertEqual((defaults["style"], defaults["strength"], slider), ("cool", 0.75, 0.75))
+        self.assertEqual(_compare(pairs, 0)[1].getpixel((100, 0)), (100, 100, 100))
+        np.testing.assert_array_equal(read_rgb(pairs[0].target)[0, 100], [100, 100, 101])
+        self.assertEqual(path.read_bytes(), saved)
 
     def test_vlm_sees_unstyled_pixels_and_report_keeps_measured_severity(self):
         regions = [{"center": [0.25, 0.5]}, {"center": [0.75, 0.5]}]

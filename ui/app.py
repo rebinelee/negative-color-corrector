@@ -131,7 +131,7 @@ _MARKER_CLICK = """
 def _warmth_defaults():
     """只传送风格参数，不把配置文件或模型设置传给客户端。"""
     try:
-        cfg = ConfigManager().load().correction
+        cfg = ConfigManager().load_correction()
         enabled, style, strength = cfg.warmth_enabled, cfg.warmth_style, cfg.warmth_strength
     except (OSError, ValueError, TypeError):
         # 配置摘要显示错误，仍允许页面加载并重试。
@@ -236,7 +236,7 @@ def _options(values: dict) -> PipelineOptions:
         overrides[name] = value
     if overrides.pop("default_base", False):
         overrides.setdefault("api_base", "")
-    for name in ("warmth_enabled", "debug_enabled", "refine_points"):
+    for name in ("warmth_enabled", "debug_enabled", "refine_points", "review_points"):
         if name in overrides:
             overrides[name] = overrides[name] == "on"
     return PipelineOptions(**overrides)
@@ -256,7 +256,7 @@ def _config_summary() -> str:
                    f"检测后端 {cfg.detector_mode}　/　{destination}")
         detail = (f"预设 {cfg.warmth_style} × {cfg.warmth_strength:g}　·　最多迭代 {cfg.max_iterations} 次　·　"
                   f"偏色容忍度 {cfg.cast_threshold:g}　·　思考强度 {cfg.vlm_reasoning_effort}　·　"
-                  f"模型请求超时 {cfg.vlm_timeout} 秒")
+                  f"模型请求超时 {cfg.vlm_timeout} 秒　·　参考点复核{'开启' if cfg.review_points else '关闭'}")
         if warning:
             summary += f"　{warning}"
     except (OSError, ValueError, TypeError) as exc:
@@ -308,6 +308,8 @@ def _controls(gr):
         choice("provider", "服务商", [("自动选择", "auto")] +
                [(p.label, p.id) for p in PROVIDERS.values()])
         controls["model"] = gr.Textbox(label="模型名称", placeholder="跟随配置或所选服务的默认模型")
+        choice("review_points", "模型复核参考点", [("开启", "on"), ("关闭", "off")],
+               info="向同一模型发送标注预览和采样结果。模型可多轮试采，直到明确确认。请求次数和费用随图片而变化。")
         controls["api_base"] = gr.Textbox(
             label="API 地址", placeholder="跟随配置",
             info="填写基础地址，例如 http://127.0.0.1:1234/v1。本地服务默认使用 http://localhost:11434/v1。",

@@ -17,6 +17,7 @@
   → 把预览发给 VLM，VLM 返回 1~3 个中性灰区域的归一化中心坐标 [x, y]
   → 回反相原始图 (原分辨率, 0-65535)，按坐标做「自适应窗口取样」
      (边长 3~11，按「噪声 + 偏置」总误差最小自动选择)
+  → 可选：用十字标注的局部图和原图采样数据请 VLM 复核，按模型确认的候选点更新取样
   → 默认等权合并各点的 RGB 均值，Debug 可按 VLM 置信度与窗口质量加权
   → 由参考 RGB 算补偿比例 scale_R/G/B           # 把参考点三通道归一到同一亮度
   → 通道补偿 × scale
@@ -376,13 +377,41 @@ python -X utf8 main.py --gui
 
 `local` 适用于 Ollama、LM Studio、llama.cpp、vLLM 等提供 OpenAI 兼容接口的本地或局域网服务。服务需支持 `/chat/completions`，模型需能读取 `image_url` 中的 Base64 图片并按提示返回 JSON。基础地址应包含服务要求的路径（通常是 `/v1`），也可以直接填写完整的对话地址。默认模型为 `llava`。旧命令和配置中的 `ollama` 仍可用。
 
-`--provider auto` 会将任意端口的 `localhost`、IPv4 回环地址和 `[::1]` 识别为本地服务。局域网地址请显式指定 `--provider local`。免密调用需选择 `-d vlm_api`。如需鉴权，可传入 `--api-key` 或在配置中设置 `providers.local_api_key`。该字段接受字符串或 `null`，留空或填 `null` 表示无密钥。
+`--provider auto` 会将任意端口的 `localhost`、IPv4 回环地址和 `[::1]` 识别为本地服务。局域网地址请显式指定 `--provider local`。选择 `-d vlm_api` 或开启参考点复核时，本地服务可免密调用。如需鉴权，可传入 `--api-key` 或在配置中设置 `providers.local_api_key`。该字段接受字符串或 `null`，留空或填 `null` 表示无密钥。
 
 如需在本机接口使用已保存的自定义密钥，请在配置中设置 `providers.custom_api_base`，或将 `detector.provider` 设为 `custom` 并填写 `detector.api_base`。仅在 CLI 或网页临时切换到 `custom` 不会把自定义密钥发送给原先配置的本地服务。
 
 CLI 全部处理成功时退出码为 `0`。指定的输入路径不存在，或任一图片读取、校色、保存失败时，CLI 会向标准错误输出原因，继续处理其余图片，最后返回 `1`。批量处理会汇总实际处理的图片中成功和失败的张数。命令行参数用法错误返回 `2`。
 
 CLI 和 Web UI 调用视觉模型定位中性灰、判断偏色时，均使用 `temperature=0.1` 来减少重复处理时的结果波动。若接口返回 HTTP 400 或 422 并指出温度参数不受支持，程序会省略该参数重试一次。输出长度沿用服务端默认值。
+
+### 模型复核参考点
+
+在 `~/.negative-corrector/config.json5` 的 `detector` 对象中设置 `review_points: true`，即可启用十字局部图复核。默认值为 `false`。配置文件和 Python 接口都只接受布尔值，给 `"false"` 加引号会触发校验错误。也可以用 `--review-points` 临时开启，或在网页「模型与服务」中将「模型复核参考点」设为「开启」。
+
+**模型复核优先于 Debug 局部优化。** 开启复核时，即使配置了 `debug.refine_points: true` 或传入 `--refine-points`，程序也会跳过本地 16 px 搜索。其他 Debug 功能照常生效。关闭复核后，程序重新按原有 Debug 设置执行，无需改回配置文件。
+
+```bash
+# 沿用配置文件中的模型和密钥，跳过最终偏色检测
+python main.py scan.tiff -w none --review-points
+
+# 临时关闭配置中的复核
+python main.py scan.tiff -w none --no-review-points
+```
+
+复核无需开启 Debug 或最终偏色检测，使用与首次选点相同的服务、模型和超时设置。模型需要同时支持图片输入和 OpenAI 兼容的函数调用。复核没有固定的总轮数。模型可继续试采新位置，直到主动调用 `confirm_points`。每轮都会向同一服务发送请求，耗时和费用随轮数增加。
+
+**初选看全图，复核看局部。** 初选仍向模型发送完整的 JPEG 预览。复核时，程序为每个参考点截取 65×65 个预览像素，按最近邻放大 5 倍，标上编号和黄色十字，再拼成一张 PNG 发送。图像边缘用深色补齐，十字交点始终位于局部图中心。模型同时收到坐标、置信度、原图窗口大小、RGB 均值和采样误差。网页预览保留原来的圆环，复核标记不写入缓存或导出图片。
+
+1. 程序按原图像素对初选点去重。同一像素只保留第一个有效点，避免重复计权。程序依次为保留的点编号、采样并生成十字局部图。
+2. 模型可调用 `inspect_points` 试采。每轮最多试 6 个位置，偏移从十字交点算起，半径为 16 个预览像素。偏移 1 个预览像素对应局部图上的 5 个像素。程序在全分辨率正像上重新取样。只有误差降低、每个通道的均值变化按 8 位折算不超过 24 级且位置未被占用的候选才有可选编号。
+3. 同一个原图像素只测量一次。同一参考点的不同偏移若落在同一个原图像素上，也会复用候选编号。模型可以从所有轮次中选择合格的候选，调用 `confirm_points` 确认，空数组表示全部保留。普通文字不会触发确认。无效编号、重复选点或坐标冲突会反馈给模型，允许它继续试采或重新确认。
+
+若连续 5 轮没有取得新的原图测量结果，也没有有效确认，程序会停止复核以避免重复计费。越界、位置已占用和重复采样都不会重置计数。新测量即使未通过色差或误差检查也会重置计数。停滞、接口请求失败或超时时，程序标明「模型复核未完成」，保留整组初选点，仍跳过本地局部优化。首次选点没有有效结果时，直接沿用片基和灰世界回退流程。
+
+同一次复核中，工具定义保持固定，候选编号随试采结果返回，便于服务端复用请求前缀。若接口明确拒绝温度参数且省略后请求成功，本次复核的后续轮次也会省略它。下一张图片重新使用默认请求参数。
+
+CLI 和网页报告显示确认及移动数量。开启 Debug 后，可在日志中查看 `review_points`、`inspect_points`、`confirm_points` 和 `point_review` 事件。等权、加权和单点预览共用最终坐标。窗口误差下降代表采样更稳定，无法保证材质本身是中性灰。
 
 ### Debug 调试
 
@@ -396,7 +425,7 @@ CLI 和 Web UI 调用视觉模型定位中性灰、判断偏色时，均使用 `
     enabled: true,
     reference_weighting: "equal", // 默认等权，可改为 weighted 或 both
     vlm_preview: "heuristic", // 默认启发式初步校色，可改为 invert 或 original
-    refine_points: false, // VLM 参考点局部优化，默认关闭
+    refine_points: false, // 仅在 detector.review_points 关闭时执行本地局部优化
   },
 }
 ```
@@ -424,17 +453,17 @@ python main.py IMG308.tif -w none --debug --vlm-preview original
 
 #### 参考点局部优化（16 px + 原图复核）
 
-开启 Debug 后，把 `debug.refine_points` 设为 `true`，或使用以下命令。用 `--no-refine-points` 可临时关闭配置文件中的 `debug.refine_points`。
+关闭模型复核并开启 Debug 后，把 `debug.refine_points` 设为 `true`，或使用以下命令。用 `--no-refine-points` 可临时关闭配置文件中的 `debug.refine_points`。
 
 ```bash
-python main.py IMG308.tif -w none --debug --refine-points --reference-weighting both
+python main.py IMG308.tif -w none --no-review-points --debug --refine-points --reference-weighting both
 ```
 
 模型仍按所选预览方式定位。程序在本机用启发式初步校色 JPEG（最长边 2048 px）搜索每个有效参考点周围 16 px 内的候选位置，无需额外调用模型。每隔 2 px 比较 13×13 窗口的平坦度、色差和移动距离。
 
 只有预览综合评分降低超过 10%，且全分辨率原图上的自适应采样误差也降低时，才考虑移动。预览和原图分别比较移动前后的各通道均值，按 8 位折算后每个通道的变化都不能超过 24 级。若候选位置与任一原始参考点或已采纳的候选点落在同一个原图像素上，则保留原点。误差降低只表示采样更稳定，不能保证材质为中性色。
 
-等权和加权共用复核后的坐标。日志中的 `point_refinement` 记录原点、候选点、误差、原图最大通道变化、像素冲突和是否采纳。没有有效 VLM 选点时沿用原有回退流程。开启此选项后，调试文件名追加 `_refined`，例如 `IMG308_debug_weighted_invert_refined.tif`。
+等权和加权共用优化后的坐标。日志中的 `point_refinement` 记录原点、候选点、误差、原图最大通道变化、像素冲突和是否采纳。没有有效 VLM 选点时沿用原有回退流程。仅当本地局部优化选项生效时，调试文件名才追加 `_refined`，例如 `IMG308_debug_weighted_invert_refined.tif`。
 
 #### 中性灰参考点对照
 

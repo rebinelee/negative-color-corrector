@@ -270,6 +270,8 @@ def _report(result, config) -> str:
         f"{result.bit_depth} 位 · 色罩 {mask.method} · 暖调 {warmth}",
         f"通道补偿  R × {mask.scale_r:.3f}   G × {mask.scale_g:.3f}   B × {mask.scale_b:.3f}",
     ]
+    if mask.review_status:
+        lines.append(mask.review_status)
     if mask.neutral_points:
         lines.append(f"原图标出 {len(mask.neutral_points)} 个 VLM 中性灰采样点。")
         if 1 <= len(mask.point_weights) <= MAX_POINT_PREVIEWS:

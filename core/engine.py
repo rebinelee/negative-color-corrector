@@ -10,7 +10,7 @@ from typing import Callable, Iterator, Literal, Optional
 import numpy as np
 from .debug_log import diagnostic, event, record_result
 
-from .config_manager import DebugConfig
+from .config_manager import DebugConfig, validate_review_points
 from .invert import invert
 from .mask_analyzer import analyze_mask, MaskResult
 from .channel_comp import apply_channel_compensation, manual_compensation
@@ -49,10 +49,15 @@ class CorrectionConfig:
     vlm_allow_keyless: bool = False
     vlm_timeout: int = 30
     debug: DebugConfig = field(default_factory=DebugConfig)
+    review_points: bool = False
 
     def __post_init__(self):
         validate_warmth(self.warmth_style, self.warmth_strength, self.warmth_enabled)
+        validate_review_points(self.review_points)
         self.max_iterations = max(0, min(self.max_iterations, MAX_FEEDBACK_ITERATIONS))
+        # 导出命名、日志和引擎共用本次生效的设置，保留调用方的原始 Debug 配置。
+        if self.review_points and self.debug.refine_points:
+            self.debug = replace(self.debug, refine_points=False)
 
     @property
     def effective_warmth_style(self) -> WarmthStyle:
@@ -148,7 +153,8 @@ class Engine:
 
         # 反相后无法可靠推断输入范围。即使命中预览缓存，原图色差复核也需要此范围。
         normalized_preview = bool(
-            use_vlm_mask and (refine_points or (cached_preprocessed_jpeg is None and vlm_preview != "heuristic"))
+            use_vlm_mask and (refine_points or self.config.review_points
+                              or (cached_preprocessed_jpeg is None and vlm_preview != "heuristic"))
             and float_max is not None and float_max <= 1 and image.min() >= 0
         )
         event("preprocess", bit_depth=bit_depth, inverted=self.config.film_type == "negative",
@@ -183,6 +189,7 @@ class Engine:
                 "cached_preprocessed_jpeg": cached_preprocessed_jpeg,
                 "reference_weighting": mode,
                 "refine_points": refine_points,
+                "review_points": self.config.review_points,
             }
         mask_info = analyze_mask(img, vlm_config=vlm_cfg)
         diagnostic(f"[Engine] 色罩分析: {mask_info}")
