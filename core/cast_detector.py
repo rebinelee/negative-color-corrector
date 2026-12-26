@@ -514,6 +514,34 @@ def _call_vlm_api(
     reasoning_effort: str = "auto",
 ) -> str:
     """调用 OpenAI 兼容的 VL 模型 API。"""
+    msg = _chat_completion(
+        api_base, api_key, model, _image_messages(prompt, image_b64),
+        timeout, reasoning_effort, prompt=prompt,
+    )
+    content = msg.get("content")
+    if content is not None and not isinstance(content, str):
+        raise RuntimeError("VLM API 响应的 message.content 应为文本")
+    content = strip_reasoning(content or "").strip()
+    if content.startswith("```"):
+        content = "\n".join(line for line in content.splitlines()
+                            if not line.startswith("```")).strip()
+    if not content:
+        if msg.get("reasoning"):
+            raise RuntimeError("API 仅返回推理内容，未返回最终答案，请检查服务端输出限制")
+        raise RuntimeError("VLM API 未返回有效的回答文本")
+    return content
+
+
+def _image_messages(prompt: str, image_b64: str, *, mime_type: str = "image/jpeg") -> list:
+    return [{"role": "user", "content": [
+        {"type": "text", "text": prompt},
+        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{image_b64}"}},
+    ]}]
+
+
+def _chat_completion(api_base, api_key, model, messages, timeout, reasoning_effort,
+                     *, prompt, tools=None, session_omissions: Optional[set[str]] = None) -> dict:
+    """共用路由、重试和脱敏逻辑。工具轮次允许空正文，并保留续轮所需字段。"""
     headers = {
         "Content-Type": "application/json",
     }
@@ -535,22 +563,12 @@ def _call_vlm_api(
     payload = {
         "model": model,
         "temperature": VLM_TEMPERATURE,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:image/jpeg;base64,{image_b64}"
-                        },
-                    },
-                ],
-            }
-        ],
-        "response_format": {"type": "json_object"},
+        "messages": messages,
     }
+    if tools:
+        payload["tools"] = tools
+    else:
+        payload["response_format"] = {"type": "json_object"}
     if effort:
         if effort == "off":
             if is_openrouter:
@@ -581,7 +599,12 @@ def _call_vlm_api(
         return response
 
     # 部分本地或自建接口不实现 JSON 模式，提示词仍要求输出 JSON。
-    optional = ("temperature", "response_format") if provider in ("local", "custom") else ("temperature",)
+    optional = ["temperature"]
+    if provider in ("local", "custom") and "response_format" in payload:
+        optional.append("response_format")
+    if session_omissions:
+        for param in session_omissions.intersection(optional):
+            del payload[param]
     while True:
         resp = send()
         if resp.ok:
@@ -619,32 +642,14 @@ def _call_vlm_api(
     if not isinstance(choice, dict) or not isinstance(choice.get("message"), dict):
         raise RuntimeError("VLM API 响应缺少有效的 choices[0].message")
     msg = choice["message"]
+    # 只在省略参数后取得有效响应时记住降级，状态由本次复核持有。
+    if session_omissions is not None:
+        session_omissions.update(p for p in optional if p not in payload)
     content = msg.get("content")
-    if content is not None and not isinstance(content, str):
-        raise RuntimeError("VLM API 响应的 message.content 应为文本")
-    # 先分离最终回答，避免原始推理进入响应日志或后续解析失败的摘要。
-    if content:
-        content = strip_reasoning(content)
-    event("vlm_response", model=data.get("model"), content=content,
+    event("vlm_response", model=data.get("model"),
+          content=strip_reasoning(content) if not tools and isinstance(content, str) else None,
           finish_reason=choice.get("finish_reason"), usage=data.get("usage"))
-
-    # 尝试提取 JSON（模型可能返回 markdown 包裹的 JSON）
-    content = (content or "").strip()
-    if content.startswith("```"):
-        # 去掉 markdown 代码块
-        lines = content.split("\n")
-        content = "\n".join(
-            line for line in lines
-            if not line.startswith("```")
-        ).strip()
-
-    if not content:
-        if msg.get("reasoning"):
-            raise RuntimeError(
-                "API 仅返回推理内容，未返回最终答案，请检查服务端输出限制"
-            )
-        raise RuntimeError("VLM API 未返回有效的回答文本")
-    return content
+    return msg
 
 
 def _normalize_reasoning_effort(value: str) -> str:

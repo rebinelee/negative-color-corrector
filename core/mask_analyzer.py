@@ -15,7 +15,9 @@ import io
 import json
 import numpy as np
 from PIL import Image
+from .config_manager import validate_review_points
 from .debug_log import diagnostic, event
+from .point_review import ReviewError, review_points
 from typing import Optional
 
 from .cache import (
@@ -54,6 +56,7 @@ class MaskResult:
     point_weights: tuple[float, ...] = ()
     level_scales: Optional[tuple[float, float, float]] = None
     weighted_variant: Optional["MaskResult"] = field(default=None, repr=False)
+    review_status: str = ""
 
 
 def analyze_mask(image: np.ndarray, vlm_config: Optional[dict] = None) -> MaskResult:
@@ -61,7 +64,8 @@ def analyze_mask(image: np.ndarray, vlm_config: Optional[dict] = None) -> MaskRe
 
     image 是反相后的 RGB 图像（支持 8-bit 和 16-bit 数值范围）。
     """
-    _h, _w = image.shape[:2]
+    if vlm_config is not None:
+        validate_review_points(vlm_config.get("review_points", False))
 
     # ── 策略 A: 预览图 → VLM 定位中性灰 ──
     if vlm_config and (vlm_config.get("api_key") or
@@ -264,6 +268,92 @@ def _local_candidate(preview: np.ndarray, center: list) -> Optional[list]:
     return candidate
 
 
+@dataclass
+class _ReferencePoint:
+    region_index: int
+    region: dict
+    rgb: np.ndarray
+    radius: int
+    error: float
+
+    @property
+    def center(self):
+        return list(map(float, self.region["center"]))
+
+    @property
+    def confidence(self):
+        return _region_confidence(self.region.get("confidence"))
+
+
+def _review_samples(image, config, jpeg, samples, sample_at, sample_range):
+    """在预览坐标系内试采，始终基于复核前的原点计算位移和原图误差。"""
+    with Image.open(io.BytesIO(jpeg)) as preview:
+        size = preview.size
+    scale = np.array(size) - 1
+    if min(scale) <= 0:
+        raise ReviewError("预览尺寸不足")
+
+    def stats(point, sample):
+        return dict(point=point, center=sample.center,
+                    preview_xy=np.rint(sample.center * scale).astype(int).tolist(),
+                    rgb=sample.rgb.tolist(), side=2 * sample.radius + 1, error=sample.error,
+                    confidence=sample.confidence)
+
+    points = [stats(i, sample) for i, sample in enumerate(samples, 1)]
+    # 复核以初选的有效参考点为基准，防止试采移到另一参考点上。
+    reserved = {_sample_pixel(image, sample.center) for sample in samples}
+    measurements = {}
+    assessments = {}
+    candidates = {}
+
+    def assess(point, pixel, center, trial):
+        original = samples[point - 1]
+        candidate = _ReferencePoint(original.region_index, dict(original.region, center=center), *trial)
+        delta = float(np.max(np.abs(candidate.rgb - original.rgb))) * 255 / sample_range
+        result = dict(stats(point, candidate), max_channel_delta_8bit=delta)
+        if delta > MAX_REFINEMENT_DELTA:
+            return dict(result, reason="color shift too large")
+        if candidate.error >= original.error:
+            return dict(result, reason="no error improvement")
+        candidate_id = len(candidates) + 1
+        candidates[candidate_id] = point, pixel, candidate
+        return dict(result, candidate_id=candidate_id)
+
+    def inspect(point, dx, dy):
+        # 偏移以标注的整数像素为起点，避免半像素中心在连续偏移时被重复舍入。
+        x, y = points[point - 1]["preview_xy"]
+        center = (np.array([x + dx, y + dy]) / scale).tolist()
+        pixel = _sample_pixel(image, center)
+        if pixel is None:
+            return {"reason": "outside sample bounds"}, False
+        if pixel in reserved:
+            return {"reason": "pixel already in use"}, False
+
+        # 同一原图像素只测一次。不同参考点各自比较色差和误差，保留独立的确认编号。
+        new_pixel = pixel not in measurements
+        if new_pixel:
+            measurements[pixel] = sample_at(center)
+        trial = measurements[pixel]
+        if trial is None:
+            return {"reason": "outside sample bounds"}, False
+        key = point, pixel
+        if key not in assessments:
+            assessments[key] = assess(point, pixel, center, trial)
+        return assessments[key], new_pixel
+
+    def conflicts(ids):
+        selected = [candidates[i] for i in ids]
+        return (len({point for point, _, _ in selected}) != len(ids)
+                or len({pixel for _, pixel, _ in selected}) != len(ids))
+
+    ids, turns = review_points(config, jpeg, size, points, inspect, conflicts)
+    updated = samples.copy()
+    for candidate_id in ids:
+        point, _, candidate = candidates[candidate_id]
+        updated[point - 1] = candidate
+    return updated, len(ids), turns
+
+
 def _vlm_find_neutral_gray(image: np.ndarray, vlm_config: dict) -> Optional[MaskResult]:
     """用 VLM 识别图中可能的中性灰区域，采样其 RGB 作为参考点。
 
@@ -314,13 +404,15 @@ def _vlm_find_neutral_gray(image: np.ndarray, vlm_config: dict) -> Optional[Mask
             diagnostic("[MaskAnalyzer] VLM 中性灰检测未返回有效区域")
             return None
 
+        # 直接调用 analyze_mask 时也应用互斥规则，复核失败时仍保留初选坐标。
+        review_enabled = vlm_config.get("review_points", False)
         search_preview = None
-        if vlm_config.get("refine_points"):
+        if vlm_config.get("refine_points") and not review_enabled:
             # 各种模型输入共用相同的搜索基准，不改变发给模型的图像或缓存键。
             try:
-                if preview_mode != "heuristic":
-                    jpeg_bytes = _preview_jpeg(image, dict(vlm_config, vlm_preview="heuristic"))
-                with Image.open(io.BytesIO(jpeg_bytes)) as preview:
+                search_jpeg = (jpeg_bytes if preview_mode == "heuristic" else
+                               _preview_jpeg(image, dict(vlm_config, vlm_preview="heuristic")))
+                with Image.open(io.BytesIO(search_jpeg)) as preview:
                     search_preview = np.asarray(preview.convert("RGB"))
             except (OSError, ValueError) as exc:
                 event("refinement_skipped", reason=str(exc))
@@ -332,15 +424,15 @@ def _vlm_find_neutral_gray(image: np.ndarray, vlm_config: dict) -> Optional[Mask
                 side_max=vlm_config.get("sample_side_max", 11),
             )
 
-        samples = []
-        errors = []
-        valid_regions = []
+        measurements = []
+        review_pixels = set()
         if search_preview is not None:
             # 预留所有原点，避免先处理的点占用后续点在复核失败时要保留的位置。
             reserved = {
                 _sample_pixel(image, r["center"]) for r in regions
                 if isinstance(r, dict) and isinstance(r.get("center"), list)
             }
+        if search_preview is not None or review_enabled:
             sample_range = 1.0 if vlm_config.get("normalized_preview") else _image_max(image, vlm_config)
 
         for index, region in enumerate(regions, 1):
@@ -350,6 +442,11 @@ def _vlm_find_neutral_gray(image: np.ndarray, vlm_config: dict) -> Optional[Mask
             center = region.get("center")
             if not isinstance(center, list) or len(center) != 2:
                 event("rejected", region=index, reason="缺少有效中心坐标")
+                continue
+            # 同一原图像素只给第一个有效参考点编号，未完成复核时也不重复计权。
+            review_pixel = _sample_pixel(image, center) if review_enabled else None
+            if review_pixel in review_pixels:
+                event("rejected", region=index, reason="重复的参考点像素", center_px=review_pixel)
                 continue
             sample_res = sample_at(center)
             if sample_res is not None and search_preview is not None:
@@ -372,33 +469,51 @@ def _vlm_find_neutral_gray(image: np.ndarray, vlm_config: dict) -> Optional[Mask
                     region = dict(region, center=center)
                     sample_res = trial
             if sample_res is not None:
-                sample, chosen_r, error = sample_res
-                samples.append(sample)
-                errors.append(error)
-                valid_regions.append(region)
-                event("sample", region=index, point=len(samples), center=center,
-                      side=2 * chosen_r + 1, rgb=sample.tolist(), error=error,
-                      confidence=_region_confidence(region.get("confidence")))
-                diagnostic(f"[MaskAnalyzer] VLM中性灰窗口 radius={chosen_r} (side={2*chosen_r+1})")
+                if review_pixel is not None:
+                    review_pixels.add(review_pixel)
+                measurements.append(_ReferencePoint(index, region, *sample_res))
             else:
                 event("rejected", region=index, reason="坐标无效或采样窗口越界")
 
-        if not samples:
+        if not measurements:
             diagnostic("[MaskAnalyzer] VLM 中性灰检测返回的区域缺少有效中心坐标")
             return None
 
-        confidences = tuple(_region_confidence(r.get("confidence")) for r in valid_regions)
+        review_status = ""
+        if review_enabled:
+            try:
+                measurements, moved, turns = _review_samples(
+                    image, vlm_config, jpeg_bytes, measurements, sample_at, sample_range,
+                )
+                review_status = f"模型已确认 {len(measurements)} 个参考点，微调 {moved} 个，共复核 {turns} 轮"
+                event("point_review", confirmed=True, moved=moved, turns=turns)
+            except Exception as exc:
+                reason = str(exc) if isinstance(exc, ReviewError) else "无法处理复核结果"
+                review_status = f"模型复核未完成（{reason}），保留复核前的参考点"
+                event("point_review", confirmed=False, reason=reason, error_type=type(exc).__name__)
+            diagnostic(f"[MaskAnalyzer] {review_status}")
+
+        for point, sample in enumerate(measurements, 1):
+            side = 2 * sample.radius + 1
+            event("sample", region=sample.region_index, point=point, center=sample.center,
+                  side=side, rgb=sample.rgb.tolist(), error=sample.error, confidence=sample.confidence)
+            diagnostic(f"[MaskAnalyzer] VLM中性灰窗口 radius={sample.radius} (side={side})")
+
+        samples = [s.rgb for s in measurements]
+        errors = [s.error for s in measurements]
+        confidences = tuple(s.confidence for s in measurements)
         confidence, weights = _reference_weights(confidences, errors)
         equal_rgb = np.mean(samples, axis=0)
         mode = vlm_config.get("reference_weighting", "equal")
-        descs = [r["description"] for r in valid_regions if isinstance(r.get("description"), str)]
-        points = tuple((float(r["center"][0]), float(r["center"][1])) for r in valid_regions)
+        descs = [s.region["description"] for s in measurements if isinstance(s.region.get("description"), str)]
+        points = tuple(tuple(s.center) for s in measurements)
         scales = tuple(_reference_scales(sample) for sample in samples)
 
         def make_mask(rgb, point_weights):
             detail = f"VLM中性灰: {', '.join(descs)} RGB=({rgb[0]:.0f},{rgb[1]:.0f},{rgb[2]:.0f})"
             mask = _compute_from_ref(image, rgb, method="vlm_gray", confidence=confidence, detail=detail)
             mask.neutral_points = points
+            mask.review_status = review_status
             mask.point_scales = scales
             mask.point_confidences = confidences
             mask.point_weights = tuple(map(float, point_weights))

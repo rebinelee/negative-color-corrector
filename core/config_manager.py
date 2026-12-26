@@ -27,6 +27,12 @@ DEFAULT_CONFIG_PATH = os.path.join(DEFAULT_CONFIG_DIR, "config.json5")
 
 # ─── 配置数据结构 ─────────────────────────────────────────
 
+def validate_review_points(value: object) -> None:
+    """文件配置和直接调用都必须显式使用布尔值开启额外的模型请求。"""
+    if not isinstance(value, bool):
+        raise ValueError("detector.review_points 必须是 true 或 false")
+
+
 @dataclass
 class DetectorConfig:
     """偏色检测器配置"""
@@ -38,6 +44,10 @@ class DetectorConfig:
     timeout: int = 30
     max_iterations: int = 10
     cast_threshold: float = 0.15
+    review_points: bool = False
+
+    def __post_init__(self):
+        validate_review_points(self.review_points)
 
 
 @dataclass
@@ -51,6 +61,19 @@ class CorrectionConfig:
 
     def __post_init__(self):
         validate_warmth(self.warmth_style, self.warmth_strength, self.warmth_enabled)
+
+    @classmethod
+    def from_section(cls, section: dict, overrides: Optional[dict] = None):
+        if not isinstance(section, dict):
+            raise ValueError("config.json5 中的 correction 必须是对象")
+        data = {**section, **(overrides or {})}
+        return cls(
+            film_type=str(data.get("film_type", cls.film_type)),
+            warmth_style=data.get("warmth_style", cls.warmth_style),
+            warmth_strength=data.get("warmth_strength", cls.warmth_strength),
+            warmth_enabled=data.get("warmth_enabled", cls.warmth_enabled),
+            levels_percentile=float(data.get("levels_percentile", cls.levels_percentile)),
+        )
 
 
 @dataclass
@@ -278,6 +301,9 @@ DEFAULT_CONFIG_CONTENT = """// ~/.negative-corrector/config.json5
     // auto 表示不发送该参数（使用模型默认值）；off 表示显式关闭思考
     reasoning_effort: "auto",
 
+    // 让模型用十字局部图复核、微调参考点。开启后跳过 debug.refine_points
+    review_points: false,
+
     // API 基础地址，例如 http://127.0.0.1:1234/v1，local 留空时使用 http://localhost:11434/v1
     api_base: "",
 
@@ -314,7 +340,7 @@ DEFAULT_CONFIG_CONTENT = """// ~/.negative-corrector/config.json5
   debug: {
     enabled: false, // Debug 总开关。开启后记录完整日志并标记文件名，关闭后忽略所有调试选项
     reference_weighting: "equal", // 参考点合并方式，仅调试时生效。equal 等权、weighted 加权、both 同时导出
-    refine_points: false, // 在初步校色预览中局部优化 VLM 参考点（16 px），原图复核后使用
+    refine_points: false, // 仅在 detector.review_points 关闭时执行 16 px 局部优化
     vlm_preview: "heuristic", // VLM 选点预览。heuristic 启发式初步校色、invert 仅反色（负片）、original 不反色
   },
 }
@@ -348,7 +374,8 @@ class ConfigManager:
 
     # ── 加载 ──
 
-    def load(self, *, correction_overrides: Optional[dict] = None) -> AppConfig:
+    def load(self, *, correction_overrides: Optional[dict] = None,
+             review_points_override: Optional[bool] = None) -> AppConfig:
         """加载配置，在校验前合并本次校色覆盖项，保留文件原始内容。"""
         path = Path(self.config_path)
 
@@ -361,8 +388,13 @@ class ConfigManager:
             print(f"[Config] 可创建配置文件: {self.config_path}")
             self._raw_data = {}
 
-        self._app_config = self._build_config(self._raw_data, correction_overrides)
+        self._app_config = self._build_config(self._raw_data, correction_overrides, review_points_override)
         return self._app_config
+
+    def load_correction(self) -> CorrectionConfig:
+        """只读取校色默认值，避免其他区段的校验错误影响网页实时预览。"""
+        data = parse_json5(self.config_path) if Path(self.config_path).exists() else {}
+        return CorrectionConfig.from_section(data.get("correction", {}))
 
     def init_default_config(self) -> str:
         """创建默认配置文件（如果还不存在）"""
@@ -471,15 +503,17 @@ class ConfigManager:
 
     # ── 内部构建 ──
 
-    def _build_config(self, data: dict, correction_overrides: Optional[dict] = None) -> AppConfig:
+    def _build_config(self, data: dict, correction_overrides: Optional[dict] = None,
+                      review_points_override: Optional[bool] = None) -> AppConfig:
         """从 dict 构建 AppConfig"""
 
-        for section in ("providers", "detector", "correction", "debug"):
+        for section in ("providers", "detector", "debug"):
             if section in data and not isinstance(data[section], dict):
                 raise ValueError(f"config.json5 中的 {section} 必须是对象")
         providers_data = data.get("providers", {})
         detector_data = data.get("detector", {})
-        correction_data = {**data.get("correction", {}), **(correction_overrides or {})}
+        if review_points_override is not None:
+            detector_data = {**detector_data, "review_points": review_points_override}
         debug_data = data.get("debug", {})
         local_api_key = providers_data.get("local_api_key")
         if local_api_key is None:
@@ -530,14 +564,7 @@ class ConfigManager:
                 timeout=int(detector_data.get("timeout", 30)),
                 max_iterations=int(detector_data.get("max_iterations", 10)),
                 cast_threshold=float(detector_data.get("cast_threshold", 0.15)),
+                review_points=detector_data.get("review_points", False),
             ),
-            correction=CorrectionConfig(
-                film_type=str(correction_data.get("film_type", "negative")),
-                warmth_style=correction_data.get("warmth_style", CorrectionConfig.warmth_style),
-                warmth_strength=correction_data.get("warmth_strength", CorrectionConfig.warmth_strength),
-                warmth_enabled=correction_data.get("warmth_enabled", CorrectionConfig.warmth_enabled),
-                levels_percentile=float(
-                    correction_data.get("levels_percentile", 0.2)
-                ),
-            ),
+            correction=CorrectionConfig.from_section(data.get("correction", {}), correction_overrides),
         )

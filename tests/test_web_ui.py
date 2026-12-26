@@ -354,6 +354,111 @@ class WebPipelineTests(unittest.TestCase):
             self.assertEqual(Path(pairs[0].target).name, f"scan_debug_equal{suffix}.png")
             self.assertNotIn("参考点局部优化开启", report)
 
+    def test_review_points_configuration_cli_web_and_logs(self):
+        self.config.write_text("""{
+            detector: {provider: "local", mode: "heuristic", review_points: true},
+            correction: {warmth_style: "none"},
+        }""", encoding="utf-8")
+        self.assertIn("参考点复核开启", _config_summary())
+        location = {"choices": [{"message": {"content": '{"regions":[{"center":[0.5,0.5]}]}'}}]}
+        confirm = {"choices": [{"message": {
+            "content": None, "reasoning_content": "private tool reasoning", "tool_calls": [{
+                "type": "function", "id": "review", "function": {
+                    "name": "confirm_points", "arguments": '{"candidate_ids":[]}',
+                },
+            }],
+        }}]}
+        self.post.return_value.json.side_effect = [location, confirm, location, confirm]
+        batch = BatchDownloads()
+        pairs, report = correct_files(
+            [self.source], _options({"review_points": INHERIT, "debug_enabled": "on",
+                                     "api_key": "secret-test-key"}), self.root, downloads=batch)
+        self.assertEqual(len(pairs), 1, report)
+        self.assertIn("模型已确认 1 个参考点", report)
+        log = Path(batch.logs[0]).read_text(encoding="utf-8")
+        self.assertIn('"review_points": true', log)
+        self.assertIn('"event": "point_review"', log)
+        for forbidden in ("private tool reasoning", "secret-test-key", "data:image/"):
+            self.assertNotIn(forbidden, log)
+        self.cli("--review-points", "--no-debug")
+        self.assertEqual(self.post.call_count, 4)
+        self.assertIn("tools", self.post.call_args.kwargs["json"])
+        self.post.reset_mock()
+        self.cli("--no-review-points")
+        self.web(review_points="off")
+        self.post.assert_not_called()
+        self.assertTrue(_options({"review_points": "on"}).review_points)
+
+    def test_invalid_review_option_does_not_enable_requests(self):
+        self.config.write_text("{detector:{review_points:'false'}}", encoding="utf-8")
+        pairs, report = self.web()
+        self.assertFalse(pairs)
+        self.assertIn("detector.review_points", report)
+        self.post.assert_not_called()
+
+    def test_review_takes_precedence_over_debug_refinement_for_the_current_batch(self):
+        self.config.write_text("""{
+            detector: {provider: "local", mode: "vlm_api", review_points: true},
+            correction: {warmth_style: "none"},
+            debug: {enabled: true, refine_points: true, vlm_preview: "original", reference_weighting: "both"},
+        }""", encoding="utf-8")
+        saved = self.config.read_bytes()
+        confirm = {"role": "assistant", "content": None, "tool_calls": [{
+            "type": "function", "id": "review",
+            "function": {"name": "confirm_points", "arguments": '{"candidate_ids":[]}'},
+        }]}
+        with patch("core.mask_analyzer._request_vlm_json", return_value={"regions": [{"center": [0.5, 0.5]}]}), \
+             patch("core.point_review._chat_completion", return_value=confirm) as review, \
+             patch("core.mask_analyzer._local_candidate", return_value=None) as local:
+            batch = BatchDownloads()
+            pairs, report = correct_files([self.source], PipelineOptions(), self.root, downloads=batch)
+            self.assertIn("跳过 Debug 参考点局部优化", report)
+            self.assertEqual([Path(p.target).name for p in pairs],
+                             ["scan_debug_equal_original.png", "scan_debug_weighted_original.png"])
+            self.assertEqual(batch.debug_suffix, "_debug_both_original")
+            self.assertEqual(Path(batch.logs[0]).name, "scan_debug_both_original.log")
+            records = [json.loads(line) for line in Path(batch.logs[0]).read_text(encoding="utf-8").splitlines()]
+            self.assertFalse(records[0]["config"]["debug"]["refine_points"])
+            self.assertNotIn("point_refinement", [r["event"] for r in records])
+            self.assertEqual(sum(r["event"] == "point_review" for r in records), 1)
+            self.cli("--refine-points")
+            self.assertTrue((self.root / "cli_debug_both_original.log").is_file())
+            local.assert_not_called()
+            self.assertEqual(review.call_count, 2)
+
+            # 关闭模型复核时，应恢复配置中的局部优化及后缀。
+            self.cli("--no-review-points")
+            self.assertTrue((self.root / "cli_debug_both_original_refined.log").is_file())
+            pairs, report = self.web(review_points="off")
+            self.assertNotIn("跳过 Debug 参考点局部优化", report)
+            self.assertEqual(Path(pairs[0].target).name, "scan_debug_equal_original_refined.png")
+            self.assertEqual(local.call_count, 2)
+            self.assertEqual(review.call_count, 2)
+        self.assertEqual(self.config.read_bytes(), saved)
+
+    def test_cli_and_web_can_override_invalid_review_setting_before_validation(self):
+        self.config.write_text("""{
+            detector: {provider: 'local', mode: 'heuristic', review_points: 'false'},
+            correction: {warmth_style: 'none'},
+        }""", encoding="utf-8")
+        saved = self.config.read_bytes()
+        self.post.return_value.json.return_value = {
+            "choices": [{"message": {"content": '{"regions":[]}'}}],
+        }
+        for flag, choice, expected in [("--no-review-points", "off", 0), ("--review-points", "on", 1)]:
+            with self.subTest(flag=flag):
+                self.post.reset_mock()
+                self.assertTrue(self.cli(flag).is_file())
+                self.assertEqual(self.post.call_count, expected)
+            with self.subTest(choice=choice):
+                self.post.reset_mock()
+                pairs, report = self.web(review_points=choice)
+                self.assertEqual(len(pairs), 1, report)
+                self.assertEqual(self.post.call_count, expected)
+        self.assertEqual(self.config.read_bytes(), saved)
+        with self.assertRaisesRegex(SystemExit, "detector.review_points"):
+            self.cli()
+
     def test_debug_batch_duplicate_names_and_archive(self):
         batch = BatchDownloads()
         pairs, report = correct_files([self.source, self.source], PipelineOptions(debug_enabled=True, reference_weighting="both"),

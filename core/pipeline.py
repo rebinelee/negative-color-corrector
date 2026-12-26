@@ -29,6 +29,7 @@ class PipelineOptions:
     reference_weighting: Optional[str] = None
     vlm_preview: Optional[str] = None
     refine_points: Optional[bool] = None
+    review_points: Optional[bool] = None
 
 
 def _infer_provider(target: Optional[str], model: str) -> str:
@@ -122,7 +123,7 @@ def build_correction_config(
     # 显式选择风格时同时决定开关，手动关闭优先。
     if options.warmth_style is not None:
         warmth["warmth_enabled"] = options.warmth_style != "none" and warmth.get("warmth_enabled", True)
-    cfg = cfg_mgr.load(correction_overrides=warmth)
+    cfg = cfg_mgr.load(correction_overrides=warmth, review_points_override=options.review_points)
     correction, detector = cfg.correction, cfg.detector
 
     def use(value, configured):
@@ -135,7 +136,7 @@ def build_correction_config(
 
     mode = use(options.detector_mode, detector.mode)
     timeout = use(options.timeout, detector.timeout)
-    required = mode == "vlm_api"
+    required = mode == "vlm_api" or detector.review_points
     warning = ""
     try:
         if timeout <= 0:
@@ -159,6 +160,8 @@ def build_correction_config(
         or options.vlm_preview in ("invert", "original")
     ):
         warning = (warning + "\nDebug 已关闭，本次忽略调试选项，使用默认预览、等权校色并沿用原文件名。").strip()
+    elif debug.enabled and debug.refine_points and detector.review_points:
+        warning = "已开启模型复核，本次跳过 Debug 参考点局部优化（refine_points）。"
 
     return CorrectionConfig(
         debug=debug,
@@ -176,5 +179,6 @@ def build_correction_config(
         vlm_allow_keyless=required and not key,
         vlm_model=model,
         vlm_timeout=timeout,
+        review_points=detector.review_points,
         vlm_reasoning_effort=use(options.reasoning_effort, detector.reasoning_effort),
     ), warning
